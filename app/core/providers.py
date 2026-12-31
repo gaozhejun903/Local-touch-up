@@ -15,7 +15,7 @@ from typing import Any, Optional, Sequence
 import requests
 from PIL import Image
 
-from . import imaging
+from . import imaging, policy
 
 DEFAULT_BBOX = [0.55, 0.52, 0.86, 0.82]
 REPAIR_INSTRUCTION_EN = (
@@ -23,6 +23,48 @@ REPAIR_INSTRUCTION_EN = (
     "surrounding area. Modify only the masked region, keep everything else unchanged, "
     "and match the nearby color, lighting, grain and sharpness. Do not add text or watermarks."
 )
+
+# 图像编辑尺寸策略：按序降级 native（按裁剪边长自适应）→ auto → 1024
+_EDIT_SIZE_STRATEGIES = ("native", "auto", "1024")
+# 进程级缓存：{ (base_url, image_model): 已验证可用的策略名 }
+_EDIT_SIZE_CACHE: dict[tuple[str, str], str] = {}
+# 进程级缓存：已验证不支持蒙版的 (base_url, image_model)，后续直接走无蒙版请求
+_EDIT_MASK_UNSUPPORTED: set[tuple[str, str]] = set()
+
+_MASK_ERROR_KEYWORDS = ("mask", "masked", "transparent", "alpha channel")
+_SIZE_ERROR_KEYWORDS = (
+    "size", "resolution", "dimension", "invalid value", "invalid_size",
+    "unsupported", "not support", "doesn't support", "width", "height", "像素", "尺寸",
+)
+_FATAL_ERROR_KEYWORDS = (
+    "safety", "moderation", "policy", "content", "prompt", "violat", "blocked",
+    "nsfw", "inappropriate",
+)
+
+
+def _reset_edit_size_cache() -> None:
+    """清空图像编辑尺寸策略与蒙版支持缓存（供测试与重配环境使用）。"""
+    _EDIT_SIZE_CACHE.clear()
+    _EDIT_MASK_UNSUPPORTED.clear()
+
+
+def _edit_request_side(crop_side: int) -> int:
+    """按裁剪边长计算期望请求边长：R = clamp(align(S, 64), 512, 2048)。"""
+    side = max(1, int(crop_side))
+    aligned = int(round(side / 64.0)) * 64
+    return max(512, min(2048, max(64, aligned)))
+
+
+def _classify_edit_400(reason: str, text: str = "") -> str:
+    """把 400 错误归类为 mask / size / fatal：蒙版关键词优先，其次尺寸，其余可识别为不可重试。"""
+    lowered = f"{reason} {text}".lower()
+    if any(k in lowered for k in _MASK_ERROR_KEYWORDS):
+        return "mask"
+    if any(k in lowered for k in _SIZE_ERROR_KEYWORDS):
+        return "size"
+    if any(k in lowered for k in _FATAL_ERROR_KEYWORDS):
+        return "fatal"
+    return "size"
 
 
 class ProviderError(Exception):
@@ -343,6 +385,8 @@ class RelayProvider:
             '"interpretation": 一句中文复述问题与修复思路, '
             '"repair_instruction": 英文指令，写给图像编辑模型，只修改蒙版区域并匹配周围颜色、光线和纹理}。'
         )
+        # 每次分析调用都必须带上原图保护规范约束（app/core/policy.py）
+        system_prompt = policy.with_analyze_constraints(system_prompt)
         hint_line = ""
         if hint is not None:
             hint_line = (
@@ -442,51 +486,88 @@ class RelayProvider:
         instruction: str,
         description: str = "",
     ) -> tuple[Image.Image, str]:
-        """调用 images/edits 重绘裁剪块；400 且不支持蒙版时退化纯提示词重试一次。"""
+        """调用 images/edits 重绘裁剪块。
+
+        请求尺寸按裁剪边长自适应（R = clamp(align(S,64),512,2048)），并把上传图、
+        蒙版与 size 三者保持一致。
+        - 400 属于尺寸被拒时按 native → auto → 1024 顺序降级；
+        - 400 像蒙版不支持时记住「本次调用不再带蒙版」，在同一档位改为无蒙版请求重试，
+          若该请求也因尺寸被拒则继续降级（仍不带蒙版），成功返回 prompt_only_fallback
+          并把可用尺寸档与「不支持蒙版」写进进程缓存，后续直接走无蒙版路径。
+        - 缓存按 (base_url, image_model) 记录，可用 _reset_edit_size_cache() 清空。
+        """
         self._check_base()
-        crop_rgb = crop_pil.convert("RGB").resize((1024, 1024), Image.LANCZOS)
-        image_bytes = _pil_to_png_bytes(crop_rgb)
-        mask_bytes = imaging.mask_to_openai_png(mask_crop_bool, 1024)
+        crop_rgb = crop_pil.convert("RGB")
+        crop_side = max(crop_rgb.size)
+        req_side = _edit_request_side(crop_side)
         instr = (instruction or "").strip() or REPAIR_INSTRUCTION_EN
-        prompt = (
+        # 每次重绘调用都必须带上原图保护规范约束（app/core/policy.py）
+        prompt = policy.with_edit_constraints(
             f"{instr}\n"
             "Edit only the masked region of this square crop; leave the rest unchanged and "
             "match the surrounding color, lighting and texture. Keep the framing identical."
         )
-        data = {
-            "model": self.image_model,
-            "prompt": prompt,
-            "size": "1024x1024",
-            "n": "1",
-        }
-        files = {
-            "image": ("image.png", image_bytes, "image/png"),
-            "mask": ("mask.png", mask_bytes, "image/png"),
-        }
-        resp = self._edit_post(data, files, with_mask=True)
-        if resp.status_code == 400:
+        fallback_prompt = policy.with_edit_constraints(
+            f"{instr}\n"
+            "Edit only the problem area (the transparent / indicated region); keep the rest "
+            "of the crop unchanged and match the surrounding color, lighting and texture."
+        )
+        cache_key = (str(self.base_url).rstrip("/"), str(self.image_model))
+        cached = _EDIT_SIZE_CACHE.get(cache_key)
+        if cached in _EDIT_SIZE_STRATEGIES:
+            strategies = list(_EDIT_SIZE_STRATEGIES[_EDIT_SIZE_STRATEGIES.index(cached):])
+        else:
+            strategies = list(_EDIT_SIZE_STRATEGIES)
+        use_mask = cache_key not in _EDIT_MASK_UNSUPPORTED
+
+        last_reason = ""
+        index = 0
+        while index < len(strategies):
+            strategy = strategies[index]
+            if strategy == "native":
+                upload_side = req_side
+                size_value = f"{req_side}x{req_side}"
+            elif strategy == "auto":
+                upload_side = req_side
+                size_value = "auto"
+            else:
+                upload_side = 1024
+                size_value = "1024x1024"
+            upload_rgb = crop_rgb
+            if upload_rgb.size != (upload_side, upload_side):
+                upload_rgb = upload_rgb.resize((upload_side, upload_side), Image.LANCZOS)
+            image_bytes = _pil_to_png_bytes(upload_rgb)
+            data = {
+                "model": self.image_model,
+                "prompt": prompt if use_mask else fallback_prompt,
+                "size": size_value,
+                "n": "1",
+            }
+            files = {"image": ("image.png", image_bytes, "image/png")}
+            if use_mask:
+                files["mask"] = ("mask.png", imaging.mask_to_openai_png(mask_crop_bool, upload_side), "image/png")
+            resp = self._edit_post(data, files, with_mask=use_mask)
+            if resp.status_code == 200:
+                _EDIT_SIZE_CACHE[cache_key] = strategy
+                if not use_mask:
+                    _EDIT_MASK_UNSUPPORTED.add(cache_key)
+                return self._decode_edit_response(resp), ("masked_edit" if use_mask else "prompt_only_fallback")
+            if resp.status_code == 400:
+                reason = _short_reason(resp, self.api_key)
+                kind = _classify_edit_400(reason, self._safe_text(resp))
+                if kind == "mask" and use_mask:
+                    # 记住本次调用蒙版不可用；同一档位立即改为不带蒙版重试
+                    use_mask = False
+                    last_reason = reason
+                    continue
+                if kind == "size":
+                    last_reason = reason
+                    index += 1
+                    continue
+                raise ProviderError(_http_error_message(resp.status_code, reason))
             reason = _short_reason(resp, self.api_key)
-            lowered = f"{reason} {self._safe_text(resp)}".lower()
-            mask_keywords = ("mask", "masked", "unsupported", "not support", "doesn't support",
-                             "transparent", "alpha channel")
-            if any(k in lowered for k in mask_keywords):
-                fallback_data = dict(data)
-                fallback_prompt = (
-                    f"{instr}\n"
-                    "Edit only the problem area (the transparent / indicated region); keep the rest "
-                    "of the crop unchanged and match the surrounding color, lighting and texture."
-                )
-                fallback_data["prompt"] = fallback_prompt
-                resp = self._edit_post(fallback_data, {"image": files["image"]}, with_mask=False)
-                if resp.status_code == 200:
-                    return self._decode_edit_response(resp), "prompt_only_fallback"
-                reason2 = _short_reason(resp, self.api_key)
-                raise ProviderError(_http_error_message(resp.status_code, reason2))
             raise ProviderError(_http_error_message(resp.status_code, reason))
-        if resp.status_code != 200:
-            reason = _short_reason(resp, self.api_key)
-            raise ProviderError(_http_error_message(resp.status_code, reason))
-        return self._decode_edit_response(resp), "masked_edit"
+        raise ProviderError(_http_error_message(400, last_reason))
 
     @staticmethod
     def _safe_text(resp: Any) -> str:

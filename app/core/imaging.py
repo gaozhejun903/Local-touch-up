@@ -49,15 +49,16 @@ def _profile_description(icc: bytes) -> str:
 
 def _short_profile_name(desc: str) -> str:
     low = desc.lower()
-    if "srgb" in low or "iec61966" in low or "iec 61966" in low:
+    compact = low.replace(" ", "").replace("_", "").replace("-", "")
+    if "srgb" in low or "iec61966" in compact:
         return "sRGB"
-    if "display p3" in low or ("p3" in low and "apple" in low):
+    if "displayp3" in compact or ("p3" in compact and "apple" in compact):
         return "Display P3"
-    if "adobe rgb" in low or "adobergb" in low:
+    if "adobergb" in compact or "adobe rgb" in low:
         return "Adobe RGB"
-    if "prophoto" in low:
+    if "prophoto" in compact:
         return "ProPhoto RGB"
-    if "rec. 2020" in low or "rec2020" in low:
+    if "rec.2020" in compact or "rec2020" in compact:
         return "Rec. 2020"
     if desc and desc != "未知色彩配置":
         return desc[:40]
@@ -94,7 +95,27 @@ def _prepare_rgb_with_color(im: Image.Image) -> tuple[Image.Image, dict]:
             exif_cs = exif_obj.get(_EXIF_COLOR_SPACE)
             exif_bytes = im.info.get("exif") or exif_obj.tobytes()
     except Exception:  # noqa: BLE001
-        pass
+        exif_obj = None
+
+    # 原图保护（规范第 1、13、15 条）：在转正/转色之前保留原生 8 位 RGB 像素，
+    # 仅当通道模式为 RGB 且无需按 EXIF 方向旋转时可用；其余情况记录原因、如实上报。
+    exif_orientation: Optional[int] = None
+    try:
+        exif_orientation = im.getexif().get(_EXIF_ORIENTATION)
+    except Exception:  # noqa: BLE001
+        exif_orientation = None
+    raw_array: Optional[np.ndarray] = None
+    raw_note = ""
+    if im.mode != "RGB":
+        raw_note = f"源图通道模式为 {im.mode}，仅 8 位 RGB 支持逐像素保留原生像素"
+    elif exif_orientation not in (None, 1):
+        raw_note = f"源图带 EXIF 方向 {exif_orientation}，读入时已按方向转正，像素布局与原文件不同"
+    else:
+        try:
+            raw_array = np.array(im, dtype=np.uint8, copy=True)
+        except Exception:  # noqa: BLE001
+            raw_array = None
+            raw_note = "源图像素无法按 8 位 RGB 读取"
 
     rgb = ImageOps.exif_transpose(im).convert("RGB")
 
@@ -133,6 +154,11 @@ def _prepare_rgb_with_color(im: Image.Image) -> tuple[Image.Image, dict]:
         "export_profile": display if not note else display + "（按值）",
         "source_format": fmt,
         "note": note,
+        # 原图保护相关：原生像素数组（桥接层取出后会从 color 中移除）、是否可逐像素保留、原因
+        "exif_orientation": exif_orientation,
+        "raw_exact": raw_array is not None,
+        "raw_note": raw_note,
+        "_raw_pixels": raw_array,
     }
     return rgb, color
 
@@ -234,6 +260,74 @@ def save_image_with_color(
                 pass
 
     out.save(path, pil_fmt, **params)
+
+
+def srgb_to_profile(img: Image.Image, icc_bytes: bytes) -> Image.Image:
+    """把 sRGB 工作图转换为原图 ICC 色彩空间（只用于蒙版内的生成像素，规范第 13、14 条）。"""
+    if not icc_bytes:
+        return img.convert("RGB")
+    dst = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+    return ImageCms.profileToProfile(img.convert("RGB"), _srgb_profile(), dst, outputMode="RGB")
+
+
+def diff_report(orig_rgb: Any, out_rgb: Any, mask_bool: np.ndarray) -> dict:
+    """逐像素比对原图与成品（规范第 17、18 条）。
+
+    蒙版内为授权修改区，蒙版外全部是受保护区，不排除任何边缘缓冲：
+    outside_changed_pixels == 0 且 outside_max_abs_diff == 0 才算通过。
+    返回 {same_shape, total_pixels, outside_pixels, outside_changed_pixels,
+    outside_max_abs_diff, inside_changed_pixels, inside_max_abs_diff, passed}。
+    """
+    a = np.asarray(orig_rgb, dtype=np.uint8)
+    b = np.asarray(out_rgb, dtype=np.uint8)
+    if a.ndim == 2:
+        a = np.stack([a] * 3, axis=-1)
+    if b.ndim == 2:
+        b = np.stack([b] * 3, axis=-1)
+    mask = np.asarray(mask_bool, dtype=bool)
+    report: dict[str, Any] = {
+        "same_shape": bool(a.shape == b.shape),
+        "total_pixels": int(a.shape[0] * a.shape[1]) if a.ndim == 3 else 0,
+        "outside_pixels": None,
+        "outside_changed_pixels": None,
+        "outside_max_abs_diff": None,
+        "inside_changed_pixels": None,
+        "inside_max_abs_diff": None,
+        "passed": False,
+    }
+    if not report["same_shape"] or a.ndim != 3 or mask.shape != a.shape[:2]:
+        return report
+    diff = np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
+    outside = ~mask
+    report["outside_pixels"] = int(np.count_nonzero(outside))
+    report["outside_changed_pixels"] = int(np.count_nonzero(diff[outside]))
+    report["outside_max_abs_diff"] = int(diff[outside].max()) if outside.any() else 0
+    report["inside_changed_pixels"] = int(np.count_nonzero(diff[mask]))
+    report["inside_max_abs_diff"] = int(diff[mask].max()) if mask.any() else 0
+    report["passed"] = (
+        report["outside_changed_pixels"] == 0 and report["outside_max_abs_diff"] == 0
+    )
+    return report
+
+
+def read_file_pixels(path: str) -> tuple[np.ndarray, Optional[bytes], tuple[int, int], str]:
+    """以统一解码方式重新读取磁盘文件（规范第 17 条）。
+
+    返回 (8 位 RGB 数组 HxWx3, 内嵌 ICC 字节或 None, (宽, 高), 文件原始模式)。
+    只解码、不做任何颜色转换或缩放。
+    """
+    with Image.open(path) as im:
+        im.load()
+        mode = im.mode
+        icc = im.info.get("icc_profile") or None
+        size = im.size
+        if mode == "RGB":
+            arr = np.array(im, dtype=np.uint8, copy=True)
+        elif mode in ("L", "P", "RGBA"):
+            arr = np.array(im.convert("RGB"), dtype=np.uint8, copy=True)
+        else:
+            raise ValueError(f"无法按统一的 8 位 RGB 解码方式读取文件（模式 {mode}）")
+    return arr, icc, size, mode
 
 
 def to_preview_data_url(img: Image.Image, max_side: int = 1600, quality: int = 88) -> str:
@@ -525,7 +619,7 @@ def harmonize_colors(
     return np.clip(adjusted, 0.0, 255.0)
 
 
-def blend_back(
+def compute_patch(
     orig_img: Image.Image,
     gen_sq_img: Image.Image,
     crop_box: tuple[int, int, int, int],
@@ -533,32 +627,46 @@ def blend_back(
     feather: float,
     color_match: bool = True,
     poisson: bool = False,
-) -> Image.Image:
-    """把生成的方形裁剪结果回贴到原图。
+) -> dict:
+    """计算局部补丁：返回 bbox / rgb(float32 0-255) / alpha(float32 0-1)。
 
-    - poisson=True：使用 cv2.seamlessClone(NORMAL_CLONE) 融合（忽略 feather/color_match）；
+    数学结果与原 blend_back 的内部计算一致：
+    - poisson=True：使用 cv2.seamlessClone(NORMAL_CLONE) 融合（忽略 feather/color_match），
+      蒙版内 alpha=1 且 rgb 取融合结果，蒙版外 alpha=0；
     - 否则：可选颜色匹配（harmonize_colors）+ 高斯羽化 alpha，
-      alpha 乘回硬蒙版，保证蒙版外像素与原图逐位相等。
+      alpha 乘回硬蒙版，保证蒙版外 alpha 恒为 0。
     """
     rgb = orig_img.convert("RGB")
     W, H = rgb.size
     orig_arr = np.asarray(rgb, dtype=np.uint8)
-    out_arr = orig_arr.copy()
     x0, y0, x1, y1 = [int(v) for v in crop_box]
     x0 = max(0, min(W, x0))
     x1 = max(x0, min(W, x1))
     y0 = max(0, min(H, y0))
     y1 = max(y0, min(H, y1))
     side_w, side_h = x1 - x0, y1 - y0
+    bbox = (x0, y0, x1, y1)
     if side_w <= 0 or side_h <= 0:
-        return rgb.copy()
+        return {
+            "bbox": bbox,
+            "rgb": np.zeros((0, 0, 3), dtype=np.float32),
+            "alpha": np.zeros((0, 0), dtype=np.float32),
+        }
 
     mask_full = np.asarray(mask_full_bool, dtype=bool)
     if mask_full.shape != (H, W):
-        return rgb.copy()
+        return {
+            "bbox": bbox,
+            "rgb": np.zeros((0, 0, 3), dtype=np.float32),
+            "alpha": np.zeros((0, 0), dtype=np.float32),
+        }
     mask_crop = mask_full[y0:y1, x0:x1]
     if not mask_crop.any():
-        return rgb.copy()
+        return {
+            "bbox": bbox,
+            "rgb": np.zeros((side_h, side_w, 3), dtype=np.float32),
+            "alpha": np.zeros((side_h, side_w), dtype=np.float32),
+        }
 
     orig_crop = orig_arr[y0:y1, x0:x1]
     gen = gen_sq_img.convert("RGB")
@@ -587,10 +695,14 @@ def blend_back(
             # 极端情况（蒙版贴边）下退回羽化融合
             blended_rgb = None
         if blended_rgb is not None:
-            result_crop = orig_crop.copy()
-            result_crop[mask_crop] = blended_rgb[mask_crop]
-            out_arr[y0:y1, x0:x1] = result_crop
-            return Image.fromarray(out_arr, mode="RGB")
+            rgb_patch = orig_crop.astype(np.float64).copy()
+            rgb_patch[mask_crop] = blended_rgb[mask_crop]
+            alpha_patch = mask_crop.astype(np.float64)
+            return {
+                "bbox": bbox,
+                "rgb": rgb_patch.astype(np.float32),
+                "alpha": alpha_patch.astype(np.float32),
+            }
         # fallthrough 到羽化路径
 
     orig_float = orig_crop.astype(np.float64)
@@ -601,11 +713,68 @@ def blend_back(
     mask_f = mask_crop.astype(np.float64)
     blurred = cv2.GaussianBlur(mask_f, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REFLECT)
     alpha = blurred * mask_f  # 乘回硬蒙版：蒙版外 alpha 恒为 0
-    alpha3 = alpha[..., None]
-    blended = orig_float * (1.0 - alpha3) + gen_float * alpha3
-    result_crop = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
-    out_arr[y0:y1, x0:x1] = result_crop
-    return Image.fromarray(out_arr, mode="RGB")
+    return {
+        "bbox": bbox,
+        "rgb": gen_float.astype(np.float32),
+        "alpha": alpha.astype(np.float32),
+    }
+
+
+def composite_edits(root_img: Image.Image, edits: Sequence[dict]) -> Image.Image:
+    """按给定顺序把补丁层叠到原图上：base*(1-a)+rgb*a，最后取整为 uint8。"""
+    root = root_img.convert("RGB")
+    base = np.asarray(root, dtype=np.float64).copy()
+    height, width = base.shape[:2]
+    for edit in edits or []:
+        if not isinstance(edit, dict):
+            continue
+        try:
+            x0, y0, x1, y1 = [int(v) for v in edit["bbox"]]
+        except (KeyError, TypeError, ValueError):
+            continue
+        x0 = max(0, min(width, x0))
+        x1 = max(x0, min(width, x1))
+        y0 = max(0, min(height, y0))
+        y1 = max(y0, min(height, y1))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        rgb_patch = np.asarray(edit["rgb"], dtype=np.float64)
+        alpha_patch = np.asarray(edit["alpha"], dtype=np.float64)
+        if alpha_patch.ndim == 2:
+            alpha_patch = alpha_patch[..., None]
+        if rgb_patch.shape[:2] != (y1 - y0, x1 - x0) or alpha_patch.shape[:2] != (y1 - y0, x1 - x0):
+            continue
+        region = base[y0:y1, x0:x1]
+        base[y0:y1, x0:x1] = region * (1.0 - alpha_patch) + rgb_patch * alpha_patch
+    out = np.clip(np.rint(base), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
+
+
+def blend_back(
+    orig_img: Image.Image,
+    gen_sq_img: Image.Image,
+    crop_box: tuple[int, int, int, int],
+    mask_full_bool: np.ndarray,
+    feather: float,
+    color_match: bool = True,
+    poisson: bool = False,
+) -> Image.Image:
+    """把生成的方形裁剪结果回贴到原图（基于 compute_patch + composite_edits）。"""
+    rgb = orig_img.convert("RGB")
+    patch = compute_patch(
+        rgb,
+        gen_sq_img,
+        crop_box,
+        mask_full_bool,
+        feather,
+        color_match=color_match,
+        poisson=poisson,
+    )
+    x0, y0, x1, y1 = patch["bbox"]
+    alpha = patch["alpha"]
+    if x1 <= x0 or y1 <= y0 or alpha.size == 0:
+        return rgb.copy()
+    return composite_edits(rgb, [patch])
 
 
 def demo_inpaint_crop(crop_pil: Image.Image, mask_crop_bool: np.ndarray) -> Image.Image:
@@ -622,3 +791,310 @@ def demo_inpaint_crop(crop_pil: Image.Image, mask_crop_bool: np.ndarray) -> Imag
     repaired = cv2.inpaint(bgr, mask_u8, 5, cv2.INPAINT_TELEA)
     out = cv2.cvtColor(repaired, cv2.COLOR_BGR2RGB)
     return Image.fromarray(out, mode="RGB")
+
+
+# ---------------------------------------------------------------------------
+# 原分辨率分块规划与拼接
+# ---------------------------------------------------------------------------
+
+DEFAULT_TILE_MAX_SIDE = 1024
+DEFAULT_TILE_MAX_COUNT = 4
+_TILE_GRID = 2
+_TILE_OVERLAP_RATIO = 0.12
+
+
+def _split_spans(total: int, parts: int) -> list[tuple[int, int]]:
+    edges = [int(round(i * total / float(parts))) for i in range(parts + 1)]
+    edges[0] = 0
+    edges[-1] = total
+    return [(edges[i], edges[i + 1]) for i in range(parts)]
+
+
+def plan_edit_tiles(
+    crop_side: int,
+    mask_crop: np.ndarray,
+    max_side: int = DEFAULT_TILE_MAX_SIDE,
+    max_tiles: int = DEFAULT_TILE_MAX_COUNT,
+) -> list[dict]:
+    """规划编辑分块。
+
+    - S <= max_side * 1.2：返回 1 块（core = window = 整张裁剪，needs_edit = mask.any()）。
+    - 否则按 K×K 网格（K=2，K² <= max_tiles）划分：cores 互不重叠且并集覆盖整张裁剪；
+      window 为 core 向外扩约 12% 得到的正方形（贴边向内收缩，始终包含 core 且不出裁剪）；
+      needs_edit 仅在 mask ∩ core 非空时为 True。
+    返回 list[dict]，每项含 index/row/col/core/window/overlap/needs_edit，坐标均为 (x0,y0,x1,y1)。
+    """
+    side = int(crop_side)
+    if side <= 0:
+        raise ValueError("裁剪边长无效")
+    mask = np.asarray(mask_crop, dtype=bool)
+    if mask.shape != (side, side):
+        raise ValueError("蒙版尺寸与裁剪边长不一致")
+    max_side = max(1, int(max_side))
+    max_tiles = max(1, int(max_tiles))
+
+    def _single() -> list[dict]:
+        core = (0, 0, side, side)
+        return [{
+            "index": 0,
+            "row": 0,
+            "col": 0,
+            "core": core,
+            "window": core,
+            "overlap": 0,
+            "needs_edit": bool(mask.any()),
+        }]
+
+    if side <= max_side * 1.2 or max_tiles < 4:
+        return _single()
+    grid = _TILE_GRID
+    if grid * grid > max_tiles:
+        grid = int(max_tiles ** 0.5)
+    if grid <= 1:
+        return _single()
+
+    xs = _split_spans(side, grid)
+    ys = _split_spans(side, grid)
+    tiles: list[dict] = []
+    index = 0
+    for row, (y0, y1) in enumerate(ys):
+        for col, (x0, x1) in enumerate(xs):
+            core = (x0, y0, x1, y1)
+            cw, ch = x1 - x0, y1 - y0
+            cell = max(cw, ch)
+            overlap = max(1, int(round(cell * _TILE_OVERLAP_RATIO)))
+            win_side = min(side, cell + 2 * overlap)
+            cx = (x0 + x1) // 2
+            cy = (y0 + y1) // 2
+            wx0 = max(0, min(side - win_side, cx - win_side // 2))
+            wy0 = max(0, min(side - win_side, cy - win_side // 2))
+            window = (wx0, wy0, wx0 + win_side, wy0 + win_side)
+            tiles.append({
+                "index": index,
+                "row": row,
+                "col": col,
+                "core": core,
+                "window": window,
+                "overlap": overlap,
+                "needs_edit": bool(mask[y0:y1, x0:x1].any()),
+            })
+            index += 1
+    return tiles
+
+
+def _tile_result_lookup(tile: dict, position: int, results: Any) -> Optional[Image.Image]:
+    if results is None:
+        return None
+    if isinstance(results, dict):
+        if tile.get("index") in results:
+            return results[tile["index"]]
+        core = tuple(tile.get("core", ()))
+        if core in results:
+            return results[core]
+        return None
+    seq = list(results)
+    if 0 <= position < len(seq):
+        return seq[position]
+    return None
+
+
+def _core_side_relation(core_a: Sequence[int], core_b: Sequence[int]) -> Optional[str]:
+    """返回 b 相对 a 的位置：left/right/top/bottom 或四角相邻，否则 None。"""
+    ax0, ay0, ax1, ay1 = [int(v) for v in core_a]
+    bx0, by0, bx1, by1 = [int(v) for v in core_b]
+    y_overlap = min(ay1, by1) > max(ay0, by0)
+    x_overlap = min(ax1, bx1) > max(ax0, bx0)
+    if y_overlap:
+        if bx1 == ax0:
+            return "left"
+        if bx0 == ax1:
+            return "right"
+    if x_overlap:
+        if by1 == ay0:
+            return "top"
+        if by0 == ay1:
+            return "bottom"
+    if bx1 == ax0 and by1 == ay0:
+        return "top_left"
+    if bx1 == ax0 and by0 == ay1:
+        return "bottom_left"
+    if bx0 == ax1 and by1 == ay0:
+        return "top_right"
+    if bx0 == ax1 and by0 == ay1:
+        return "bottom_right"
+    return None
+
+
+def _sample_window_field(
+    field: dict,
+    gx0: int,
+    gy0: int,
+    cw: int,
+    ch: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """把 field 的 window 生成场对齐到全局矩形 [gx0,gx0+cw)×[gy0,gy0+ch)，返回 (值, 覆盖掩码)。"""
+    wx0, wy0, wx1, wy1 = field["window"]
+    vals = np.zeros((ch, cw, 3), dtype=np.float64)
+    cov = np.zeros((ch, cw), dtype=bool)
+    ix0, ix1 = max(gx0, wx0), min(gx0 + cw, wx1)
+    iy0, iy1 = max(gy0, wy0), min(gy0 + ch, wy1)
+    if ix0 < ix1 and iy0 < iy1:
+        vals[iy0 - gy0:iy1 - gy0, ix0 - gx0:ix1 - gx0] = field["adjusted"][
+            iy0 - wy0:iy1 - wy0, ix0 - wx0:ix1 - wx0
+        ]
+        cov[iy0 - gy0:iy1 - gy0, ix0 - gx0:ix1 - gx0] = True
+    return vals, cov
+
+
+def compose_generated_crop(
+    crop_pil: Image.Image,
+    mask_crop_bool: np.ndarray,
+    tiles: Sequence[dict],
+    results: Any,
+) -> Image.Image:
+    """把各 tile 的生成结果拼回 crop 尺寸的 RGB 图。
+
+    以原 crop 为底：仅处理 results 中提供的 tile（未生成区域保持原像素）。
+    每个已生成 tile：结果缩放到 window 尺寸 → 以 window 内蒙版外的原始像素为环带
+    局部对齐颜色，得到该块在 window 坐标系下的生成场，再只写入自己的 core（cores 互不重叠，
+    逐像素结果与处理顺序无关、可重复）。
+
+    接缝采用「对称邻块过渡」：core 边界带宽度 `feather_w = overlap // 2`，沿某条公共边
+    本块权重从 core 边界处的 0.5 线性升到内退 feather_w 处的 1.0（对应邻块 weight 从 0.5
+    降到 0）。若共边/对角相邻 core 也已生成、且该像素落在邻块 window 内，则按上述权重对
+    邻块 window 坐标下的生成场做可分离（x/y 乘积）对称混合：公共边两侧权重 0.5/0.5 对齐，
+    四块交角处四块各 0.25，与处理顺序无关；边界带内蒙版像素同样只由生成内容混合，不混入原图。
+    若相邻 core 未生成（或不存在，如 crop 外边界）：非蒙版像素按权重向原图过渡；蒙版像素
+    强制取本块生成值（权重 1.0），绝不把未修复的原图像素混进蒙版。
+    results 可为 {tile.index: PIL.Image} 或与 tiles 等长的序列（None 表示该块未生成）。
+    """
+    rgb = crop_pil.convert("RGB")
+    W, H = rgb.size
+    orig = np.asarray(rgb, dtype=np.float64)
+    out = orig.copy()
+    mask = np.asarray(mask_crop_bool, dtype=bool)
+    if mask.shape != (H, W):
+        mask = np.zeros((H, W), dtype=bool)
+
+    fields: list[dict] = []
+    for pos, tile in enumerate(tiles):
+        res = _tile_result_lookup(tile, pos, results)
+        if res is None:
+            continue
+        wx0, wy0, wx1, wy1 = [int(v) for v in tile["window"]]
+        wx0 = max(0, min(W, wx0))
+        wx1 = max(wx0, min(W, wx1))
+        wy0 = max(0, min(H, wy0))
+        wy1 = max(wy0, min(H, wy1))
+        ww, wh = wx1 - wx0, wy1 - wy0
+        if ww <= 0 or wh <= 0:
+            continue
+        gen = res.convert("RGB")
+        if gen.size != (ww, wh):
+            gen = gen.resize((ww, wh), Image.LANCZOS)
+        gen_np = np.asarray(gen, dtype=np.float64)
+        orig_win = orig[wy0:wy1, wx0:wx1]
+        mask_win = mask[wy0:wy1, wx0:wx1]
+        adjusted = harmonize_colors(gen_np, orig_win, mask_win)
+        fields.append({
+            "tile": tile,
+            "window": (wx0, wy0, wx1, wy1),
+            "adjusted": adjusted,
+        })
+    field_by_core = {tuple(f["tile"]["core"]): f for f in fields}
+    diag_sides = {
+        "top_left": ("left", "top"),
+        "top_right": ("right", "top"),
+        "bottom_left": ("left", "bottom"),
+        "bottom_right": ("right", "bottom"),
+    }
+
+    for field in fields:
+        tile = field["tile"]
+        wx0, wy0, wx1, wy1 = field["window"]
+        adjusted = field["adjusted"]
+        cx0, cy0, cx1, cy1 = [int(v) for v in tile["core"]]
+        lx0 = max(0, min(wx1 - wx0, cx0 - wx0))
+        ly0 = max(0, min(wy1 - wy0, cy0 - wy0))
+        lx1 = max(lx0, min(wx1 - wx0, cx1 - wx0))
+        ly1 = max(ly0, min(wy1 - wy0, cy1 - wy0))
+        cw, ch = lx1 - lx0, ly1 - ly0
+        if cw <= 0 or ch <= 0:
+            continue
+        gx0, gy0 = wx0 + lx0, wy0 + ly0
+        tile_core = adjusted[ly0:ly0 + ch, lx0:lx0 + cw]
+        orig_core = orig[gy0:gy0 + ch, gx0:gx0 + cw]
+        core_mask = mask[gy0:gy0 + ch, gx0:gx0 + cw]
+
+        neighbors: dict[str, dict] = {}
+        for other_tile in tiles:
+            if other_tile is tile:
+                continue
+            rel = _core_side_relation(tile["core"], other_tile["core"])
+            if rel is not None:
+                neighbors[rel] = other_tile
+
+        feather_w = max(1, int(tile.get("overlap", 0)) // 2)
+        xx = np.broadcast_to(np.arange(cw, dtype=np.float64)[None, :], (ch, cw))
+        yy = np.broadcast_to(np.arange(ch, dtype=np.float64)[:, None], (ch, cw))
+        d_to = {
+            "left": xx,
+            "right": (cw - 1) - xx,
+            "top": yy,
+            "bottom": (ch - 1) - yy,
+        }
+        needed_sides = {s for s in d_to if s in neighbors}
+        for rel in neighbors:
+            if rel in diag_sides:
+                needed_sides.update(diag_sides[rel])
+        base_w = {s: np.zeros((ch, cw), dtype=np.float64) for s in d_to}
+        for s in needed_sides:
+            base_w[s] = 0.5 * np.clip(1.0 - d_to[s] / float(feather_w), 0.0, 1.0)
+
+        own_x = np.clip(1.0 - base_w["left"] - base_w["right"], 0.0, 1.0)
+        own_y = np.clip(1.0 - base_w["top"] - base_w["bottom"], 0.0, 1.0)
+        own_w = own_x * own_y
+        val_sum = tile_core * own_w[..., None]
+        w_sum = own_w.copy()
+        orig_w = np.zeros((ch, cw), dtype=np.float64)
+
+        for side, axis_own in (("left", own_y), ("right", own_y),
+                               ("top", own_x), ("bottom", own_x)):
+            other_tile = neighbors.get(side)
+            if other_tile is None:
+                continue
+            w_side = base_w[side] * axis_own
+            other_field = field_by_core.get(tuple(other_tile["core"]))
+            if other_field is not None:
+                vals, cov = _sample_window_field(other_field, gx0, gy0, cw, ch)
+                w_gen = w_side * cov
+                val_sum += vals * w_gen[..., None]
+                w_sum += w_gen
+                orig_w += w_side * (~cov)
+            else:
+                orig_w += w_side
+
+        for rel, (sx, sy) in diag_sides.items():
+            other_tile = neighbors.get(rel)
+            if other_tile is None:
+                continue
+            w_diag = base_w[sx] * base_w[sy]
+            other_field = field_by_core.get(tuple(other_tile["core"]))
+            if other_field is not None:
+                vals, cov = _sample_window_field(other_field, gx0, gy0, cw, ch)
+                w_gen = w_diag * cov
+                val_sum += vals * w_gen[..., None]
+                w_sum += w_gen
+                orig_w += w_diag * (~cov)
+            else:
+                orig_w += w_diag
+
+        # 原图只允许进入非蒙版像素；蒙版像素权重全部留给生成内容
+        orig_eff = orig_w * (~core_mask)
+        val_sum += orig_core * orig_eff[..., None]
+        w_sum += orig_eff
+        blended = tile_core.copy()
+        pos = w_sum > 1e-9
+        blended[pos] = val_sum[pos] / w_sum[pos, None]
+        out[gy0:gy0 + ch, gx0:gx0 + cw] = blended
+    return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode="RGB")

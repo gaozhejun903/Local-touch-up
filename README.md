@@ -1,55 +1,82 @@
 # LocalRetouch 局部修图
 
-Windows 桌面修图应用：用户用自然语言描述画面问题（或顺手框选范围），系统生成蒙版，AI 只重生成蒙版内的区域，再与原图羽化衔接。蒙版外像素保持原样，不做整图重绘。界面为亮色液态玻璃主题 + 多彩渐变背景，按工作流顺序组织：顶部四步导航（导入 → 描述 → 蒙版 → 成片）、左侧竖排蒙版工具条、右侧随步骤切换的情境面板、底部版本胶片条，版式参考苹果官网与 IOPaint / RapidRAW 的开源做法（见 `docs/ui_research.md`）。设计文档见 `设计思路.md`，搭建契约见 `docs/build_spec.md`。
+LocalRetouch 是一款 Windows 桌面修图工具。用一句话描述要修改的地方，检查模型标出的蓝色蒙版，再决定哪些像素可以改动。每次修复都会生成独立图层，方便单独关闭或重做。
 
-## 功能与流程
+**使用前请确认照片可以发给所选服务。** 分析时，程序会发送整张照片的 JPEG 预览图（长边最多 1280 像素）、描述和可选的框选坐标。即使先框选目标，分析服务仍能看到完整画面。重绘时发送包含周围环境的裁剪图、修复指令和蒙版。如果服务拒收蒙版，程序会尝试只用裁剪图和指令重绘。最终合成在本机完成，写入范围仍由蒙版限定。
 
-1. **配置**：右上角设置里填中转站地址、API Key、视觉模型（默认 `gpt-4o`）、图像模型（默认 `gpt-image-1`），可测试连接；点「自动获取模型」会用当前地址与 Key 调 `GET /models` 拉取可用模型，填入两个模型输入框的下拉候选。没有演示模式，解析与重绘都走中转站接口；未填 Key 时提示先配置。
-2. **上传**：拖入图片或点击选择（JPG / PNG / WEBP / TIFF / BMP）。
-3. **描述问题**：输入自然语言，可选先在图上框出大致范围。
-4. **确认蒙版**：视觉模型返回问题类型、区域、解释与英文修复指令；蒙版可用框选 / 画笔 / 橡皮修改，可调边缘过渡、颜色匹配、泊松融合。
-5. **局部生成**：按"裁剪块 + 蒙版"调用图像编辑接口（OpenAI 兼容 `/images/edits`）；接口不接受蒙版时自动退化为纯提示词编辑。
-6. **衔接与导出**：颜色统计匹配 + 羽化回贴（或泊松融合）；前后对比滑杆；导出 PNG / JPEG（JPEG 可选质量 85/92/95/100）到新文件。
+## 快速启动
 
-## 运行
+已有打包目录时，双击 `dist\LocalRetouch\LocalRetouch.exe` 即可启动。复制到其他电脑时请保留整个 `LocalRetouch` 文件夹。程序优先使用 Microsoft Edge WebView2 显示窗口。
+
+从源码运行时，在项目根目录打开 PowerShell。以下命令以 Python 3.12 为例。
 
 ```powershell
-# 源码运行
-python run_app.py
-
-# 打包（PyInstaller onedir）
-python build_exe.py
-# 产物：dist\LocalRetouch\LocalRetouch.exe
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run_app.py
 ```
 
-### API Key 用环境变量提供（推荐）
+后面的开发命令使用 `python`。如果按上面的步骤创建了虚拟环境，可以将其替换为 `.\.venv\Scripts\python.exe`。
+
+## 第一次修图
+
+1. 打开右上角的「设置」，填写服务地址和 API Key。默认地址为 `https://api.openai.com/v1`，视觉模型默认为 `gpt-4o`，图像模型默认为 `gpt-image-1`。使用兼容服务时填写它提供的 API 根地址，程序会自行拼接接口路径。
+2. 点击「自动获取模型」查看候选列表，分别选择支持图片分析和图片编辑的模型，保存后测试连接。「测试连接」只访问 `GET /models`。实际修图还需要 `POST /chat/completions` 返回可解析的分析结果，以及 `POST /images/edits` 接受图片编辑请求。
+3. 选择原始照片或拖入 JPG、PNG、WebP、TIFF、BMP 文件。可以先框出大致范围，再输入“去掉右下角地砖上的纸屑，保留砖缝和旁边的阴影”，点击「分析问题，生成蒙版」。
+4. 放大检查蓝色区域。用画笔补齐纸屑边缘，用橡皮擦掉误选的砖缝。按需修改修复指令、边缘过渡、颜色匹配或泊松融合设置，再点「开始修复」。
+5. 拖动分隔线对比修复前后，检查砖缝是否连续、边缘是否有色差。需要处理另一处时点「继续修下一处」。图层和版本历史保存在本次会话的内存中，关闭程序前请导出需要保留的版本。
+6. 点击「导出成片」，用新文件名保存。建议先存 PNG 母版，再按需另存 JPEG 分享副本（质量可选 85、92、95、100）。**不要选择原文件路径**，保存对话框会建议新文件名，但后端没有拦截同路径写入。
+
+## 画布操作与快捷键
+
+- **滚轮 / `Ctrl+滚轮`**：以鼠标所在位置为中心缩放（适应窗口 ~ 8 倍；触控板捏合同效）；**`Alt+滚轮`** 左右平移视图（向下滚视图向右，不改变缩放）；画布右下角缩放 HUD 显示真实像素百分比，也可点「−」「+」「适应」；**双击画布**在「适应窗口 ↔ 100%（1 图 px = 1 CSS px）」之间切换。
+- **空格 + 左键拖动**（或中键拖动）：平移画布，带边界钳制，成片对比时同样可用。
+- **`\`**：在成片对比态按住查看本轮修改前的原图，松开恢复；也可按住顶部的「按住看原图」按钮。
+- **`Ctrl+Z`** 撤销，**`Ctrl+Shift+Z`** 或 **`Ctrl+Y`** 重做；版本胶片条上每个非基准版本右上角的 × 可删除该版本（删除当前版本会回退到其父版本）。
+- **`[` / `]`**：在确认蒙版态减小 / 增大画笔笔径。
+
+## 修复图层（单独关闭 / 重生成 / 重叠提示 / 只读自检）
+
+每次「开始修复」都会记成一个补丁层（蒙版内的生成像素 + 羽化权重 + 当时的提示词与融合参数），最终成片始终由「原图 + 启用的图层按顺序合成」得到，而不是把上一版成品整图交给 AI 反复重绘（契约见 `docs/edit_layers_spec.md`）。成片面板的「修复图层」列表支持：
+
+- **勾选 / 取消**：关闭某一层后从原图重新合成一个新版本，其余层保留；与它重叠且顺序更后的层标「需复检」。
+- **重生成**：以该层下方各层的合成为上下文，用同一蒙版与提示词重新生成这一层并替换，不动其它层。
+- **删除**：永久移除该层并重新合成（历史版本仍在胶片条里可回看）。
+- **重叠提示**：新蒙版的硬区域与已有启用层重叠 ≥ 2% 时，生成后提示「与「修复 N」重叠 x%」，重叠处按后层优先。
+- 胶片条首项标注「只读」，不能在版本列表中删除。从旧版本继续修复时，后续图层会自动关闭，可再手动打开。
+- **只读自检**：每层显示「接缝 · 纹理」（补丁内外环色差 ΔE 与拉普拉斯噪声比，只读测量、不调用 AI）；接缝 > 15 或纹理比超出 0.35–1.8 时标黄提示复检。
+- **撤销与图层一致**：`Ctrl+Z` / `Ctrl+Y` 退回或前进到某个版本时，图层列表的勾选与自检按该版本实际应用的层回显；此时再点开关、删除、重生成或继续修，前端会把当前显示的版本作为基准传给后端，先对齐到该版本的应用集合再操作，不会丢掉其它层。
+
+## 用环境变量配置 API Key
 
 程序不会把 Key 写死在代码里。读取优先级：环境变量 > 本地配置文件。
 
 - `LOCALRETOUCH_API_KEY`（若未设置则读 `OPENAI_API_KEY`）：API Key。只要环境变量里有 Key，软件不会把它写入 `config.json`，设置里的 Key 输入框也会锁定并显示“已通过环境变量设置”。
 - `LOCALRETOUCH_BASE_URL`、`LOCALRETOUCH_CHAT_MODEL`、`LOCALRETOUCH_IMAGE_MODEL`：可选，覆盖中转站地址与模型名（不设则在设置弹窗里改）。
 
-设置方法（Windows 用户环境变量，永久生效）：
+在项目根目录运行 `.\scripts\set_api_key.bat`，按提示粘贴 Key，输入时屏幕不会回显。脚本设置的是 Windows 用户环境变量。设置后请重新打开终端和应用。
 
-```powershell
-# 方式一：双击或运行，粘贴 Key 时屏幕不回显
-scripts\set_api_key.bat
+默认配置文件为 `%APPDATA%\LocalRetouch\config.json`，可用 `LOCALRETOUCH_HOME` 指定其他配置目录。直接在界面保存的 Key 会以明文写入配置文件，请勿分享该文件。设置环境变量不会自动清除以前保存的 Key。
 
-# 方式二：直接传参
-powershell -ExecutionPolicy Bypass -File scripts\set_api_key.ps1 -Key "sk-你的Key"
-```
+## 原图保护规范（每次 AI 调用都必须遵守）
 
-设置后需重新打开 LocalRetouch.exe（已打开的程序不会继承新环境变量）。
+完整 20 条见 [`docs/ai_local_regeneration_protection.md`](docs/ai_local_regeneration_protection.md)，代码侧单一事实来源是 `app/core/policy.py`（规则原文、约束句、版本号），项目根 `AGENTS.md` 将其设为强制约定。
 
-其余配置（中转站地址、模型名）保存在 `%APPDATA%\LocalRetouch\config.json`（可用环境变量 `LOCALRETOUCH_HOME` 重定向）；旧版本若在设置里保存过 Key，仍会作为后备读取。Key 不会写入日志或返回给前端。
+- **每次请求都带约束**：分析调用（`/chat/completions`）的 system 提示附加 `ANALYZE_PROMPT_CONSTRAINTS_ZH`，重绘调用（`/images/edits`，含纯提示词退化路径）的 prompt 附加 `EDIT_PROMPT_CONSTRAINTS_EN`：只改蒙版区、匹配曝光/色温/光照/阴影/反射/纹理/噪点/锐度/景深/镜头，禁止全局调整与无关内容改动。
+- **原图像素空间合成**：载入原图时保留原生 8 位 RGB 像素副本（原 ICC 空间）；生成结果只作为补丁素材，父版本原生像素副本起步，仅把蒙版内的生成像素写入（广色域原图只把蒙版内像素从 sRGB 工作空间转回原 ICC）。蒙版外一个像素都不写。
+- **合成门禁**：版本保存前逐像素比对父版本，蒙版外差异像素数必须为 0、各通道最大绝对差必须为 0，否则拒绝保存并报中文错误。
+- **导出后重读校验**：导出完成会重新打开最终文件，与原始照片逐像素比较并校验 ICC 字节，结果写入回执 `verification`（`passed`、`outside_changed_pixels`、`outside_max_abs_diff`、`inside_changed_pixels`、`icc_identical`、`reasons`、`notes`）；有损格式（JPEG / WebP）标注 `lossless_master: false`，仅作分享副本。任何未通过项都会在导出提示里如实显示，不会宣称完全无损。
+- **已知差距**：非 8 位 RGB（16 位、CMYK、灰度、带透明通道）、EXIF 方向非 1、HDR 源图不支持逐像素保留，回执里会写明原因。
 
 ## 色彩管理（避免导出色差）
 
 - **读取时先取色彩数据**：载入图片（点击选择或拖入）时先读取 ICC 配置、EXIF ColorSpace（sRGB / 未校准）、DPI 与 EXIF 方向，画布顶部会显示识别到的色彩配置（如 `sRGB`、`Display P3`）。
 - **编辑在 sRGB 工作空间**：原图带非 sRGB ICC（如 Display P3、Adobe RGB）时，先转到 sRGB 再交给模型与融合，保证模型看到的颜色与预览一致；蒙版外像素仍保持原值。
-- **导出按原配置输出**：原图带 ICC 的转回原配置并嵌入同一份 ICC；原图未标记的按 sRGB 输出并嵌入标准 sRGB ICC，避免看图软件各自猜测；EXIF 方向归 1、色彩空间标为 sRGB，DPI 一并保留（PNG / JPEG / WebP / TIFF）。导出完成的提示会写明本次导出的色彩配置。
+- **导出按原配置输出**：导出以原图原生像素副本为底，只替换蒙版内像素，嵌入原 ICC 字节；原图未标记 ICC 的按 sRGB 输出并嵌入标准 sRGB ICC，避免看图软件各自猜测；EXIF 方向归 1、色彩空间标为 sRGB，DPI 一并保留（PNG / JPEG / WebP / TIFF）。导出完成的提示会写明本次导出的色彩配置与校验结果。
 
-## 目录
+## 代码与设计文档
+
+界面设计见 [设计思路](设计思路.md) 和 [界面调研](docs/ui_research.md)，前后端接口见 [搭建契约](docs/build_spec.md)，版本和图层的关系见 [图层设计](docs/edit_layers_spec.md)。合成使用本地 Python 图像处理代码，无需启动 Photoshop。
 
 ```
 run_app.py            启动入口
@@ -62,19 +89,41 @@ design_skills/        参考的 GitHub UI skill 原文（taste-skill、glassmorp
 tests/                test_core.py、test_gui_smoke.py、shots/ 截图与交互脚本
 ```
 
-## 测试
+## 测试与打包
+
+在项目根目录运行离线测试，无需 API Key。自检使用内置样图和模拟服务，检查导入、分析、生成、PNG 导出和选区外像素差异。
 
 ```powershell
-$env:PYTHONIOENCODING='utf-8'
-python -m unittest tests.test_core        # 后端 47 项（离线桩提供方，不联网）
-python tests\test_gui_smoke.py            # 桌面窗口 + 真实桥冒烟
-python tests\shots\_shots.py              # 七张界面截图 + 溢出/控制台检查
-python tests\shots\_interact.py           # 浏览器 Mock 桥交互链路
-dist\LocalRetouch\LocalRetouch.exe --selftest out.json   # 打包产物自检
+$env:PYTHONIOENCODING = 'utf-8'
+python -m unittest tests.test_core
+python run_app.py --selftest "$env:TEMP\LocalRetouch-source.json"
+Get-Content -Raw -Encoding UTF8 "$env:TEMP\LocalRetouch-source.json"
+```
+
+查看报告顶层的 `ok` 和最后一步的 `verification`。选区外变化像素数 `outside_changed_pixels` 和最大通道差值 `outside_max_abs_diff` 都应为 0。若 `passed` 为 `false`，请查看 `reasons`。原图没有 ICC 时，`icc_identical` 可以为空，处理方式见 `notes`。
+
+桌面窗口测试需要可交互的 Windows 会话。浏览器测试使用模拟接口，另需安装 Playwright 和 Chromium。截图脚本会更新 `tests/shots/` 下的截图。
+
+```powershell
+python tests\test_gui_smoke.py
+python -m pip install playwright
+python -m playwright install chromium
+python tests\shots\_interact.py
+python tests\shots\_shots.py
+```
+
+修改前端或后端源码后，重新打包才能在 EXE 中看到变化。PyInstaller 需要单独安装。
+
+```powershell
+python -m pip install pyinstaller
+python build_exe.py
+Start-Process -FilePath .\dist\LocalRetouch\LocalRetouch.exe -ArgumentList '--selftest out.json' -Wait
+Get-Content -Raw -Encoding UTF8 .\out.json
 ```
 
 ## 已知限制
 
-- 真实中转站接口未在本机联调（无 Key），联调时重点看 `/chat/completions` 的 JSON 输出与 `/images/edits` 是否接受蒙版。
-- 图像编辑请求固定 1024×1024 裁剪块，超大图只回贴裁剪区域，其余像素不变。
-- 自然语言定位目前由视觉模型直接给 bbox，未接本地分割模型细化边界。
+- 视觉模型返回矩形框，程序没有用本地分割模型细化轮廓。目标形状不规则时，请在生成前手动修整蒙版。
+- 大范围修复最多拆成 2×2 个重叠块，分别重绘后再拼接。单块超过 2048 像素时可能缩放，建议放大检查细节和拼接处。
+- 桌面界面提供 PNG 和 JPEG。后端还可识别 TIFF、WebP 和 BMP 导出请求。JPEG 即使选质量 100 也可能改变选区外像素。
+- 离线自检无法验证真实服务的模型权限、蒙版支持和尺寸限制。如果能获取模型但修复失败，请根据失败阶段检查对应接口。

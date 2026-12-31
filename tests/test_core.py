@@ -20,6 +20,7 @@ from PIL import Image
 
 from app.core import config as config_mod
 from app.core import imaging
+from app.core import policy
 from app.core import providers as providers_mod
 from app.core.bridge import Api
 from app.core.providers import DemoProvider, ProviderError, RelayProvider, get_provider
@@ -96,6 +97,19 @@ def make_edit_png_bytes(size: int = 64) -> bytes:
     arr[..., 0] = 180
     arr[..., 1] = 90
     arr[..., 2] = 60
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def make_gradient_png_bytes(side: int, seed: int = 0) -> bytes:
+    """生成带明显梯度的正方形 PNG 字节（指定任意边长）。"""
+    xs = np.linspace(0, 1, side, dtype=np.float64)[None, :]
+    ys = np.linspace(0, 1, side, dtype=np.float64)[:, None]
+    arr = np.empty((side, side, 3), dtype=np.uint8)
+    arr[..., 0] = np.clip(30 + 180 * xs + 20 * (seed % 3), 0, 255)
+    arr[..., 1] = np.clip(200 - 140 * ys + 30 * (seed % 2), 0, 255)
+    arr[..., 2] = np.clip(80 + 100 * (1 - xs) + 60 * ys, 0, 255)
     buf = io.BytesIO()
     Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
     return buf.getvalue()
@@ -466,6 +480,9 @@ class DemoProviderTests(unittest.TestCase):
 
 class RelayProviderTests(unittest.TestCase):
 
+    def setUp(self) -> None:
+        providers_mod._reset_edit_size_cache()
+
     def _provider(self) -> RelayProvider:
         return RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
 
@@ -580,21 +597,26 @@ class RelayProviderTests(unittest.TestCase):
         mask[20:60, 20:60] = True
         out, mode_used = provider.edit(crop, mask, "Repair the masked region only.", "desc")
         self.assertEqual(mode_used, "masked_edit")
+        # 返回图尺寸就是模型实际返回的尺寸（64x64），不做额外缩放
         self.assertEqual(out.size, (64, 64))
         self.assertEqual(out.mode, "RGB")
         method, url, kw = provider.session.calls[0]
         self.assertEqual(url, "https://relay.example.com/v1/images/edits")
         self.assertIn("mask", kw["files"])
         self.assertIn("image", kw["files"])
-        self.assertEqual(kw["data"]["size"], "1024x1024")
+        # 80px 裁剪期望请求边长 = clamp(align(80,64)=64, 512, 2048) = 512，不再写死 1024
+        req_side = providers_mod._edit_request_side(80)
+        self.assertEqual(req_side, 512)
+        self.assertEqual(kw["data"]["size"], f"{req_side}x{req_side}")
+        self.assertNotEqual(kw["data"]["size"], "1024x1024")
         self.assertEqual(kw["data"]["n"], "1")
         self.assertEqual(kw["data"]["model"], "gpt-image-1")
         self.assertIn("masked region", kw["data"]["prompt"])
-        # 上传图与蒙版均为 1024x1024
+        # 上传图、蒙版与 size 三者尺寸一致
         img_im = Image.open(io.BytesIO(kw["files"]["image"][1]))
         mask_im = Image.open(io.BytesIO(kw["files"]["mask"][1]))
-        self.assertEqual(img_im.size, (1024, 1024))
-        self.assertEqual(mask_im.size, (1024, 1024))
+        self.assertEqual(img_im.size, (req_side, req_side))
+        self.assertEqual(mask_im.size, (req_side, req_side))
         self.assertEqual(mask_im.mode, "RGBA")
 
     def test_edit_downloads_url(self):
@@ -634,10 +656,11 @@ class RelayProviderTests(unittest.TestCase):
     def test_edit_non_mask_400_does_not_fallback(self):
         provider = self._provider()
         provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            FakeResponse(400, {"error": {"message": "prompt rejected by safety system"}}),
         ])
         with self.assertRaises(ProviderError) as ctx:
             provider.edit(make_synthetic_image(80, 80), np.ones((80, 80), dtype=bool), "instr", "desc")
+        # 既非蒙版也非尺寸：不降级、不重试
         self.assertEqual(len(provider.session.calls), 1)
         self.assertIn("400", str(ctx.exception))
 
@@ -1044,6 +1067,1299 @@ class ColorProfileTests(unittest.TestCase):
             self.assertEqual(im.info.get("icc_profile"), imaging.srgb_icc_bytes())
             diff = np.abs(np.asarray(im.convert("RGB"), dtype=int) - arr.astype(int)).max()
             self.assertLessEqual(diff, 2)
+
+
+# ---------------------------------------------------------------------------
+# providers: 自适应请求尺寸与降级缓存
+# ---------------------------------------------------------------------------
+
+class AdaptiveEditSizeTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        providers_mod._reset_edit_size_cache()
+
+    def _provider(self) -> RelayProvider:
+        return RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
+
+    def _ok_png_response(self, side: int = 128) -> FakeResponse:
+        png = make_gradient_png_bytes(side)
+        return FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]})
+
+    @staticmethod
+    def _mask(side: int) -> np.ndarray:
+        mask = np.zeros((side, side), dtype=bool)
+        mask[side // 4: side * 3 // 4, side // 4: side * 3 // 4] = True
+        return mask
+
+    def test_edit_request_side_rule(self):
+        self.assertEqual(providers_mod._edit_request_side(80), 512)
+        self.assertEqual(providers_mod._edit_request_side(300), 512)
+        self.assertEqual(providers_mod._edit_request_side(600), 576)
+        self.assertEqual(providers_mod._edit_request_side(1024), 1024)
+        self.assertEqual(providers_mod._edit_request_side(1500), 1472)
+        self.assertEqual(providers_mod._edit_request_side(3000), 2048)
+
+    def test_edit_size_follows_crop_side_300_and_1500(self):
+        for side, expected in ((300, 512), (1500, 1472)):
+            providers_mod._reset_edit_size_cache()
+            provider = self._provider()
+            provider.session = FakeSession([self._ok_png_response(128)])
+            crop = make_synthetic_image(side, side)
+            out, mode_used = provider.edit(crop, self._mask(side), "instr", "desc")
+            self.assertEqual(mode_used, "masked_edit")
+            self.assertEqual(out.size, (128, 128))
+            kw = provider.session.calls[0][2]
+            self.assertEqual(kw["data"]["size"], f"{expected}x{expected}")
+            self.assertNotEqual(kw["data"]["size"], "1024x1024")
+            img_im = Image.open(io.BytesIO(kw["files"]["image"][1]))
+            mask_im = Image.open(io.BytesIO(kw["files"]["mask"][1]))
+            self.assertEqual(img_im.size, (expected, expected))
+            self.assertEqual(mask_im.size, (expected, expected))
+
+    def test_edit_400_size_degrades_to_auto_and_caches(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            self._ok_png_response(96),
+        ])
+        crop = make_synthetic_image(600, 600)
+        out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode_used, "masked_edit")
+        self.assertEqual(out.size, (96, 96))
+        calls = provider.session.calls
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
+        self.assertEqual(calls[1][2]["data"]["size"], "auto")
+        # auto 仍按裁剪边长上传，蒙版保持存在
+        self.assertIn("mask", calls[1][2]["files"])
+        img_im = Image.open(io.BytesIO(calls[1][2]["files"]["image"][1]))
+        self.assertEqual(img_im.size, (576, 576))
+
+        # 第二次同 (base_url, model)：直接用缓存的 auto，不再浪费被拒的 native 请求
+        provider.session = FakeSession([self._ok_png_response(64)])
+        out2, mode2 = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode2, "masked_edit")
+        self.assertEqual(out2.size, (64, 64))
+        self.assertEqual(len(provider.session.calls), 1)
+        self.assertEqual(provider.session.calls[0][2]["data"]["size"], "auto")
+
+    def test_edit_400_size_degrades_auto_then_1024(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            FakeResponse(400, {"error": {"message": "unsupported resolution"}}),
+            self._ok_png_response(72),
+        ])
+        crop = make_synthetic_image(1500, 1500)
+        out, mode_used = provider.edit(crop, self._mask(1500), "instr", "desc")
+        self.assertEqual(mode_used, "masked_edit")
+        self.assertEqual(out.size, (72, 72))
+        calls = provider.session.calls
+        self.assertEqual([c[2]["data"]["size"] for c in calls],
+                         ["1472x1472", "auto", "1024x1024"])
+        img_im = Image.open(io.BytesIO(calls[2][2]["files"]["image"][1]))
+        mask_im = Image.open(io.BytesIO(calls[2][2]["files"]["mask"][1]))
+        self.assertEqual(img_im.size, (1024, 1024))
+        self.assertEqual(mask_im.size, (1024, 1024))
+        # 缓存 1024 档
+        provider.session = FakeSession([self._ok_png_response(64)])
+        provider.edit(crop, self._mask(1500), "instr", "desc")
+        self.assertEqual(len(provider.session.calls), 1)
+        self.assertEqual(provider.session.calls[0][2]["data"]["size"], "1024x1024")
+
+    def test_edit_returns_model_output_size_unchanged(self):
+        for out_side in (256, 900):
+            providers_mod._reset_edit_size_cache()
+            provider = self._provider()
+            provider.session = FakeSession([self._ok_png_response(out_side)])
+            crop = make_synthetic_image(80, 80)
+            out, _mode = provider.edit(crop, self._mask(80), "instr", "desc")
+            self.assertEqual(out.size, (out_side, out_side))
+            self.assertEqual(out.mode, "RGB")
+
+    def test_edit_size_rejection_keeps_mask_not_prompt_fallback(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "unsupported image size"}}),
+            self._ok_png_response(64),
+        ])
+        crop = make_synthetic_image(600, 600)
+        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode_used, "masked_edit")
+        calls = provider.session.calls
+        self.assertEqual(len(calls), 2)
+        self.assertIn("mask", calls[1][2]["files"])
+        self.assertEqual(calls[1][2]["data"]["size"], "auto")
+
+    def test_edit_mask_rejection_after_size_degrade(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            FakeResponse(400, {"error": {"message": "mask is not supported by this model"}}),
+            self._ok_png_response(64),
+        ])
+        crop = make_synthetic_image(600, 600)
+        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode_used, "prompt_only_fallback")
+        calls = provider.session.calls
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
+        self.assertEqual(calls[1][2]["data"]["size"], "auto")
+        self.assertNotIn("mask", calls[2][2]["files"])
+        self.assertEqual(calls[2][2]["data"]["size"], "auto")
+
+    def test_edit_mask_400_then_size_400_continues_without_mask(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "mask is not supported by this model"}}),
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            self._ok_png_response(64),
+        ])
+        crop = make_synthetic_image(600, 600)
+        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode_used, "prompt_only_fallback")
+        calls = provider.session.calls
+        self.assertEqual(len(calls), 3)
+        # 第 1 次带 mask + native；第 2 次立即无 mask + 同档 native；第 3 次无 mask + auto
+        self.assertIn("mask", calls[0][2]["files"])
+        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
+        self.assertNotIn("mask", calls[1][2]["files"])
+        self.assertEqual(calls[1][2]["data"]["size"], "576x576")
+        self.assertNotIn("mask", calls[2][2]["files"])
+        self.assertEqual(calls[2][2]["data"]["size"], "auto")
+
+        # 缓存后第二次调用：直接走无蒙版 + auto，仅 1 次请求
+        provider.session = FakeSession([self._ok_png_response(48)])
+        out2, mode2 = provider.edit(crop, self._mask(600), "instr", "desc")
+        self.assertEqual(mode2, "prompt_only_fallback")
+        self.assertEqual(out2.size, (48, 48))
+        self.assertEqual(len(provider.session.calls), 1)
+        only = provider.session.calls[0][2]
+        self.assertNotIn("mask", only["files"])
+        self.assertEqual(only["data"]["size"], "auto")
+
+    def test_reset_edit_size_cache_renegotiates(self):
+        provider = self._provider()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            self._ok_png_response(64),
+        ])
+        crop = make_synthetic_image(600, 600)
+        provider.edit(crop, self._mask(600), "instr", "desc")
+        providers_mod._reset_edit_size_cache()
+        provider.session = FakeSession([
+            FakeResponse(400, {"error": {"message": "invalid size value"}}),
+            self._ok_png_response(64),
+        ])
+        provider.edit(crop, self._mask(600), "instr", "desc")
+        calls = provider.session.calls
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
+        self.assertEqual(calls[1][2]["data"]["size"], "auto")
+
+
+# ---------------------------------------------------------------------------
+# imaging: 分块规划、拼接
+# ---------------------------------------------------------------------------
+
+class TilePlanTests(unittest.TestCase):
+
+    @staticmethod
+    def _sparse_mask(side: int) -> np.ndarray:
+        mask = np.zeros((side, side), dtype=bool)
+        mask[side // 5: side // 5 + max(4, side // 10), side // 4: side // 4 + max(4, side // 10)] = True
+        mask[side * 3 // 5: side * 3 // 5 + max(4, side // 12), side * 3 // 5: side * 3 // 5 + max(4, side // 12)] = True
+        return mask
+
+    def test_plan_single_tile_small_sizes(self):
+        for side in (80, 320, 1024):
+            mask = self._sparse_mask(side)
+            tiles = imaging.plan_edit_tiles(side, mask)
+            self.assertEqual(len(tiles), 1)
+            tile = tiles[0]
+            self.assertEqual(tile["core"], (0, 0, side, side))
+            self.assertEqual(tile["window"], (0, 0, side, side))
+            self.assertTrue(tile["needs_edit"])
+            empty = imaging.plan_edit_tiles(side, np.zeros((side, side), dtype=bool))
+            self.assertEqual(len(empty), 1)
+            self.assertFalse(empty[0]["needs_edit"])
+
+    def test_plan_invariants_large_sizes(self):
+        for side in (1280, 2000, 3000, 4000):
+            mask = self._sparse_mask(side)
+            tiles = imaging.plan_edit_tiles(side, mask)
+            self.assertGreaterEqual(len(tiles), 2)
+            self.assertLessEqual(len(tiles), 4)
+            total_area = 0
+            for tile in tiles:
+                x0, y0, x1, y1 = tile["core"]
+                wx0, wy0, wx1, wy1 = tile["window"]
+                self.assertTrue(0 <= x0 < x1 <= side and 0 <= y0 < y1 <= side)
+                self.assertTrue(0 <= wx0 < wx1 <= side and 0 <= wy0 < wy1 <= side)
+                self.assertEqual(wx1 - wx0, wy1 - wy0)
+                self.assertGreaterEqual(wx1 - wx0, max(x1 - x0, y1 - y0))
+                self.assertTrue(wx0 <= x0 and wx1 >= x1 and wy0 <= y0 and wy1 >= y1)
+                expected = bool(mask[y0:y1, x0:x1].any())
+                self.assertEqual(tile["needs_edit"], expected)
+                total_area += (x1 - x0) * (y1 - y0)
+            self.assertEqual(total_area, side * side)
+            # 两两不交
+            cores = [t["core"] for t in tiles]
+            for i in range(len(cores)):
+                for j in range(i + 1, len(cores)):
+                    ax0, ay0, ax1, ay1 = cores[i]
+                    bx0, by0, bx1, by1 = cores[j]
+                    overlap_w = min(ax1, bx1) - max(ax0, bx0)
+                    overlap_h = min(ay1, by1) - max(ay0, by0)
+                    self.assertTrue(overlap_w <= 0 or overlap_h <= 0)
+
+    def test_plan_small_mask_edits_few_tiles(self):
+        side = 2000
+        mask = np.zeros((side, side), dtype=bool)
+        mask[1500:1540, 200:260] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        self.assertEqual(len(tiles), 4)
+        need = [t for t in tiles if t["needs_edit"]]
+        self.assertEqual(len(need), 1)
+        # 蒙版只落在左下（row=1,col=0）那一块
+        self.assertEqual((need[0]["row"], need[0]["col"]), (1, 0))
+
+    def test_plan_overlap_and_max_tiles(self):
+        side = 2000
+        mask = np.ones((side, side), dtype=bool)
+        tiles = imaging.plan_edit_tiles(side, mask)
+        for tile in tiles:
+            x0, y0, x1, y1 = tile["core"]
+            wx0, wy0, wx1, wy1 = tile["window"]
+            core_side = x1 - x0
+            # overlap 约为 cell 的 10%~15%
+            self.assertGreaterEqual(tile["overlap"], int(core_side * 0.10))
+            self.assertLessEqual(tile["overlap"], int(core_side * 0.15))
+            self.assertEqual((wx1 - wx0, wy1 - wy0), (core_side + 2 * tile["overlap"],) * 2)
+
+        for max_tiles in (1, 2):
+            limited = imaging.plan_edit_tiles(side, mask, max_tiles=max_tiles)
+            self.assertLessEqual(len(limited), max_tiles)
+        with self.assertRaises(ValueError):
+            imaging.plan_edit_tiles(0, mask)
+        with self.assertRaises(ValueError):
+            imaging.plan_edit_tiles(side, np.ones((10, 10), dtype=bool))
+
+
+class ComposeCropTests(unittest.TestCase):
+
+    def _crop(self, side: int = 1280) -> Image.Image:
+        xs = np.linspace(0, 1, side, dtype=np.float64)[None, :]
+        ys = np.linspace(0, 1, side, dtype=np.float64)[:, None]
+        arr = np.empty((side, side, 3), dtype=np.float64)
+        arr[..., 0] = 60 + 120 * xs + 20 * ys
+        arr[..., 1] = 80 + 90 * ys + 15 * xs
+        arr[..., 2] = 100 + 70 * (1 - xs) + 30 * ys
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+    @staticmethod
+    def _colored_tile(side: int, seed: int, base: tuple[int, int, int]) -> Image.Image:
+        xs = np.linspace(0, 1, side, dtype=np.float64)[None, :]
+        ys = np.linspace(0, 1, side, dtype=np.float64)[:, None]
+        rng = np.random.default_rng(seed)
+        arr = np.empty((side, side, 3), dtype=np.float64)
+        arr[..., 0] = base[0] + 70 * xs + 30 * ys
+        arr[..., 1] = base[1] + 60 * (1 - xs) + 40 * ys
+        arr[..., 2] = base[2] + 50 * xs * ys + 30 * (1 - ys)
+        arr = np.clip(arr + rng.normal(0, 4, size=arr.shape), 0, 255).astype(np.uint8)
+        return Image.fromarray(arr, mode="RGB")
+
+    def test_compose_preserves_unedited_pixels(self):
+        side = 1280
+        crop = self._crop(side)
+        mask = np.zeros((side, side), dtype=bool)
+        mask[200:260, 200:260] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        gen_img = Image.open(io.BytesIO(make_gradient_png_bytes(500))).convert("RGB")
+        out = imaging.compose_generated_crop(crop, mask, tiles, {0: gen_img})
+        self.assertEqual(out.size, (side, side))
+        self.assertEqual(out.mode, "RGB")
+        orig_arr = np.asarray(crop)
+        out_arr = np.asarray(out)
+        x0, y0, x1, y1 = tiles[0]["core"]
+        outside = np.ones((side, side), dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        # 未生成块的像素与原 crop 逐位相等
+        self.assertTrue(np.array_equal(out_arr[outside], orig_arr[outside]))
+        # 生成块 core 内发生明显变化（非全同）
+        self.assertTrue(np.any(out_arr[y0:y1, x0:x1] != orig_arr[y0:y1, x0:x1]))
+
+    def test_compose_masked_core_pixels_come_from_generated(self):
+        side = 1280
+        crop = self._crop(side)
+        mask = np.zeros((side, side), dtype=bool)
+        mask[260:300, 240:300] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        tile0 = tiles[0]
+        wx0, wy0, wx1, wy1 = tile0["window"]
+        result_img = self._colored_tile(400, 3, (40, 180, 90))
+        out = imaging.compose_generated_crop(crop, mask, tiles, {0: result_img})
+
+        # 手动复算 tile0 局部对齐后的值，蒙版像素应取全权重生成结果
+        orig = np.asarray(crop, dtype=np.float64)
+        gen = np.asarray(result_img.resize((wx1 - wx0, wy1 - wy0), Image.LANCZOS), dtype=np.float64)
+        adjusted = imaging.harmonize_colors(gen, orig[wy0:wy1, wx0:wx1], mask[wy0:wy1, wx0:wx1])
+        out_arr = np.asarray(out)
+        ys, xs = np.where(mask)
+        for y, x in list(zip(ys, xs))[::37]:
+            expected = np.clip(np.rint(adjusted[y - wy0, x - wx0]), 0, 255).astype(np.int32)
+            self.assertTrue(np.array_equal(out_arr[y, x].astype(np.int32), expected))
+        masked_out = out_arr[mask]
+        masked_orig = np.asarray(crop)[mask]
+        self.assertFalse(np.array_equal(masked_out, masked_orig))
+
+    def test_compose_seams_smooth_and_no_holes(self):
+        side = 1280
+        crop = self._crop(side)
+        mask = np.zeros((side, side), dtype=bool)
+        tiles = imaging.plan_edit_tiles(side, mask)
+        bases = [(200, 60, 60), (50, 190, 70), (50, 70, 200), (190, 180, 40)]
+        results = {
+            t["index"]: self._colored_tile(256, t["index"], bases[t["index"] % 4])
+            for t in tiles
+        }
+        out = imaging.compose_generated_crop(crop, mask, tiles, results)
+        out_arr = np.asarray(out, dtype=np.int32)
+        self.assertEqual(out.size, (side, side))
+        # 无纯黑空洞
+        self.assertEqual(int((out_arr.sum(axis=2) == 0).sum()), 0)
+        self.assertGreater(float(out_arr.mean()), 20.0)
+        # 相邻像素差平滑（不存在硬拼缝）
+        dy = np.abs(np.diff(out_arr, axis=0)).max()
+        dx = np.abs(np.diff(out_arr, axis=1)).max()
+        self.assertLessEqual(int(max(dy, dx)), 30)
+
+    def test_compose_symmetric_seam_across_mask_boundary(self):
+        side = 1280
+        mask = np.zeros((side, side), dtype=bool)
+        mask[520:760, 520:760] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        self.assertEqual(len(tiles), 4)
+        base_crop = self._crop(side)
+        marker = np.array([0, 255, 255], dtype=np.uint8)
+        marked = np.asarray(base_crop).copy()
+        marked[mask] = marker
+        crop = Image.fromarray(marked, mode="RGB")
+        bases = [(230, 40, 40), (40, 230, 40), (40, 40, 230), (230, 220, 40)]
+        results = {
+            t["index"]: self._colored_tile(300, 5 + t["index"], bases[t["index"] % 4])
+            for t in tiles
+        }
+        out = imaging.compose_generated_crop(crop, mask, tiles, results)
+        out_arr = np.asarray(out)
+
+        # (a) 公共边两侧相邻像素差小：中心蒙版内竖/横缝平滑，全边也无突变硬缝
+        as_int = out_arr.astype(np.int32)
+        seam_x = np.abs(as_int[520:760, 640] - as_int[520:760, 639]).max()
+        seam_y = np.abs(as_int[640, 520:760] - as_int[639, 520:760]).max()
+        self.assertLessEqual(int(max(seam_x, seam_y)), 12)
+        full_seam_x = np.abs(as_int[:, 640] - as_int[:, 639]).max()
+        full_seam_y = np.abs(as_int[640, :] - as_int[639, :]).max()
+        self.assertLessEqual(int(max(full_seam_x, full_seam_y)), 25)
+
+        # (b) 边界带内属于蒙版的像素无原图泄漏（不是标记色，全部来自生成结果混合）
+        feather_w = max(1, max(t["overlap"] for t in tiles) // 2)
+        band = np.zeros((side, side), dtype=bool)
+        for t in tiles:
+            x0, y0, x1, y1 = t["core"]
+            band[y0:y0 + feather_w, x0:x1] = True
+            band[y1 - feather_w:y1, x0:x1] = True
+            band[y0:y1, x0:x0 + feather_w] = True
+            band[y0:y1, x1 - feather_w:x1] = True
+        band_mask = mask & band
+        self.assertTrue(band_mask.any())
+        leaked = np.all(out_arr[band_mask] == marker, axis=-1)
+        self.assertFalse(bool(leaked.any()))
+        # 公共边 0.5/0.5 对齐：以中心竖缝上下两块的手工混合值核对（各自生成场各占 0.5）
+        t0, t1 = tiles[0], tiles[1]
+        orig_arr = marked.astype(np.float64)
+        adj_by_index = {}
+        for t in (t0, t1):
+            wx0, wy0, wx1, wy1 = t["window"]
+            g = np.asarray(
+                results[t["index"]].resize((wx1 - wx0, wy1 - wy0), Image.LANCZOS),
+                dtype=np.float64,
+            )
+            adj_by_index[t["index"]] = imaging.harmonize_colors(
+                g, orig_arr[wy0:wy1, wx0:wx1], mask[wy0:wy1, wx0:wx1]
+            )
+        y_pick = 560  # 蒙版内、靠近中心竖缝但避开四块交角
+        x0w, y0w, _, _ = t0["window"]
+        x1w, y1w, _, _ = t1["window"]
+        v0 = adj_by_index[0][y_pick - y0w, 639 - x0w]
+        v1 = adj_by_index[1][y_pick - y1w, 639 - x1w]
+        expect = np.clip(np.rint(0.5 * v0 + 0.5 * v1), 0, 255).astype(np.int32)
+        self.assertTrue(np.array_equal(out_arr[y_pick, 639].astype(np.int32), expect))
+        # 相邻像素（tile1 左边界）同样 0.5/0.5 对称
+        v0b = adj_by_index[0][y_pick - y0w, 640 - x0w]
+        v1b = adj_by_index[1][y_pick - y1w, 640 - x1w]
+        expect_b = np.clip(np.rint(0.5 * v0b + 0.5 * v1b), 0, 255).astype(np.int32)
+        self.assertTrue(np.array_equal(out_arr[y_pick, 640].astype(np.int32), expect_b))
+
+        # 与处理顺序无关
+        out_rev = imaging.compose_generated_crop(crop, mask, list(reversed(tiles)), results)
+        self.assertTrue(np.array_equal(out_arr, np.asarray(out_rev)))
+
+    def test_compose_unpaired_core_mask_boundary_keeps_generated(self):
+        side = 1280
+        mask = np.zeros((side, side), dtype=bool)
+        mask[520:760, 520:760] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        marker = np.array([0, 255, 255], dtype=np.uint8)
+        marked = np.asarray(self._crop(side)).copy()
+        marked[mask] = marker
+        crop = Image.fromarray(marked, mode="RGB")
+        result0 = self._colored_tile(300, 9, (230, 40, 40))
+
+        # 只生成左上块：其右/下 core 边界带内的蒙版像素仍必须取本块生成值
+        out = imaging.compose_generated_crop(crop, mask, tiles, {0: result0})
+        out_arr = np.asarray(out)
+        tile0 = tiles[0]
+        wx0, wy0, wx1, wy1 = tile0["window"]
+        orig_arr = marked.astype(np.float64)
+        gen = np.asarray(
+            result0.resize((wx1 - wx0, wy1 - wy0), Image.LANCZOS), dtype=np.float64
+        )
+        adjusted = imaging.harmonize_colors(gen, orig_arr[wy0:wy1, wx0:wx1], mask[wy0:wy1, wx0:wx1])
+        # (600, 639) 位于 tile0 core 右边界（d=0）且属于蒙版
+        expected = np.clip(np.rint(adjusted[600 - wy0, 639 - wx0]), 0, 255).astype(np.int32)
+        self.assertTrue(np.array_equal(out_arr[600, 639].astype(np.int32), expected))
+        self.assertFalse(np.array_equal(out_arr[600, 639], marker))
+        # (639, 600) 位于 tile0 core 下边界（d=0）且属于蒙版
+        expected2 = np.clip(np.rint(adjusted[639 - wy0, 600 - wx0]), 0, 255).astype(np.int32)
+        self.assertTrue(np.array_equal(out_arr[639, 600].astype(np.int32), expected2))
+        # 未生成的邻块区域保持原像素
+        self.assertTrue(np.array_equal(
+            out_arr[tile0["core"][3]:, :], np.asarray(crop)[tile0["core"][3]:, :]
+        ))
+
+    def test_compose_seq_results_repeatable(self):
+        side = 1280
+        crop = self._crop(side)
+        mask = np.zeros((side, side), dtype=bool)
+        mask[60:120, 60:120] = True
+        mask[900:960, 900:960] = True
+        tiles = imaging.plan_edit_tiles(side, mask)
+        img0 = self._colored_tile(160, 1, (80, 120, 200))
+        img2 = self._colored_tile(160, 2, (200, 100, 80))
+        a = np.asarray(imaging.compose_generated_crop(crop, mask, tiles, [img0, None, img2, None]))
+        b = np.asarray(imaging.compose_generated_crop(crop, mask, tiles, {0: img0, 2: img2}))
+        c = np.asarray(imaging.compose_generated_crop(crop, mask, tiles, {0: img0, 2: img2}))
+        self.assertTrue(np.array_equal(a, b))
+        self.assertTrue(np.array_equal(b, c))
+
+
+# ---------------------------------------------------------------------------
+# bridge: 多块编排端到端
+# ---------------------------------------------------------------------------
+
+class ScriptedEditProvider:
+    """离线假提供方：记录调用并返回带梯度的同尺寸生成图。"""
+
+    def __init__(self, mode: str = "masked_edit", fail_on_call: int = -1):
+        self.mode = mode
+        self.fail_on_call = fail_on_call
+        self.calls = []
+
+    def edit(self, crop_pil, mask_crop_bool, instruction, description=""):
+        self.calls.append((tuple(crop_pil.size), tuple(np.asarray(mask_crop_bool).shape),
+                           bool(np.asarray(mask_crop_bool).any())))
+        if self.fail_on_call >= 0 and len(self.calls) - 1 == self.fail_on_call:
+            raise ProviderError("模拟生成失败")
+        return self._gen(crop_pil), self.mode
+
+    @staticmethod
+    def _gen(crop_pil: Image.Image) -> Image.Image:
+        w, h = crop_pil.size
+        xs = np.linspace(0, 1, w, dtype=np.float64)[None, :]
+        ys = np.linspace(0, 1, h, dtype=np.float64)[:, None]
+        arr = np.empty((h, w, 3), dtype=np.float64)
+        arr[..., 0] = 60 + 150 * xs + 30 * ys
+        arr[..., 1] = 200 - 120 * ys + 40 * xs
+        arr[..., 2] = 30 + 100 * (1 - xs) + 80 * ys
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+
+class BridgeTilesTests(TempHomeCase):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.api = Api()
+        self.provider = ScriptedEditProvider()
+        self.api.provider_factory = lambda cfg: self.provider
+
+    def test_generate_multi_tile_preserves_outside_pixels(self):
+        orig = make_synthetic_image(1600, 1600)
+        orig_arr = np.asarray(orig)
+        orig_id = self.api._store_image(orig, "big.png", {"parent_id": None, "label": "原图"})
+        spec = {"bbox": [0.1, 0.1, 0.9, 0.9], "strokes": [], "feather": 0.012}
+        mask = imaging.rasterize_mask(orig.size, spec)
+        res = self.api.generate(orig_id, "大图修复", "instr", spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        result = res["result"]
+        self.assertEqual(result["mode_used"], "masked_edit")
+        self.assertEqual(result["tiles"], 4)
+        self.assertEqual(result["crop_side"], 1280)
+        self.assertIn("4 块", result["note"])
+        self.assertEqual(len(self.provider.calls), 4)
+        for call in self.provider.calls:
+            self.assertTrue(call[2])
+        new_id = result["image"]["id"]
+        self.assertEqual(self.api.meta[new_id]["tiles"], 4)
+        new_arr = np.asarray(self.api.images[new_id])
+        # 蒙版外逐位相等、蒙版内确实变化
+        self.assertTrue(np.array_equal(new_arr[~mask], orig_arr[~mask]))
+        self.assertFalse(np.array_equal(new_arr[mask], orig_arr[mask]))
+
+    def test_generate_single_tile_calls_once_and_old_note(self):
+        orig = make_synthetic_image(320, 240)
+        orig_id = self.api._store_image(orig, "small.png", {"parent_id": None, "label": "原图"})
+        spec = {"bbox": [0.4, 0.4, 0.7, 0.7], "strokes": [], "feather": 0.012}
+        res = self.api.generate(orig_id, "小幅修复", "instr", spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(res["result"]["tiles"], 1)
+        self.assertEqual(res["result"]["note"], "已调用中转站图像编辑接口")
+        self.assertNotIn("块", res["result"]["note"])
+
+    def test_generate_only_needed_tile_calls_once(self):
+        orig = make_synthetic_image(320, 240)
+        orig_id = self.api._store_image(orig, "small.png", {"parent_id": None, "label": "原图"})
+        spec = {"bbox": [0.4, 0.4, 0.7, 0.7], "strokes": [], "feather": 0.012}
+
+        def fake_plan(side, mask_crop, max_side=1024, max_tiles=4):
+            x1 = side // 2
+            y1 = side // 2
+            return [
+                {"index": 0, "row": 0, "col": 0, "core": (0, 0, x1, y1),
+                 "window": (0, 0, side, side), "overlap": 8, "needs_edit": True},
+                {"index": 1, "row": 0, "col": 1, "core": (x1, 0, side, y1),
+                 "window": (0, 0, side, side), "overlap": 8, "needs_edit": False},
+                {"index": 2, "row": 1, "col": 0, "core": (0, y1, x1, side),
+                 "window": (0, 0, side, side), "overlap": 8, "needs_edit": False},
+                {"index": 3, "row": 1, "col": 1, "core": (x1, y1, side, side),
+                 "window": (0, 0, side, side), "overlap": 8, "needs_edit": False},
+            ]
+
+        with mock.patch.object(imaging, "plan_edit_tiles", side_effect=fake_plan):
+            res = self.api.generate(orig_id, "小蒙版", "instr", spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(res["result"]["tiles"], 1)
+
+    def test_generate_tile_failure_returns_chinese_error_without_partial(self):
+        orig = make_synthetic_image(1600, 1600)
+        orig_id = self.api._store_image(orig, "big.png", {"parent_id": None, "label": "原图"})
+        self.provider = ScriptedEditProvider(fail_on_call=1)
+        spec = {"bbox": [0.1, 0.1, 0.9, 0.9], "strokes": [], "feather": 0.012}
+        res = self.api.generate(orig_id, "大图修复", "instr", spec)
+        self.assertFalse(res["ok"])
+        self.assertIn("分块重绘", res["error"])
+        self.assertIn("模拟生成失败", res["error"])
+        self.assertEqual(len(self.api.images), 1)
+        self.assertEqual(self.api.repair_counter, 0)
+
+
+# ---------------------------------------------------------------------------
+# 原图保护规范（docs/ai_local_regeneration_protection.md）
+# ---------------------------------------------------------------------------
+
+P3_ICM_PATH = r"C:\Windows\System32\spool\drivers\color\TPLCD_1659_DisplayP3.icm"
+
+
+class ProtectionPolicyTests(TempHomeCase):
+    """每次 AI 调用带约束、蒙版外零差异门禁、导出重读逐像素校验。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.api = Api()
+        self.api.provider_factory = lambda cfg: DemoProvider()
+        self.orig = make_synthetic_image()
+        self.mask_spec = {"bbox": [0.4, 0.4, 0.7, 0.7], "strokes": [], "feather": 0.012}
+
+    def _load(self, img=None, name="orig.png", save_kwargs=None):
+        path = os.path.join(self.tmp, name)
+        (img or self.orig).save(path, "PNG", **(save_kwargs or {}))
+        res = self.api.load_image_path(path)
+        self.assertTrue(res["ok"], res.get("error"))
+        return res["image"]["id"], path
+
+    def test_policy_has_20_rules_and_constraint_helpers_idempotent(self):
+        self.assertEqual(len(policy.RULES), 20)
+        self.assertIn("选区外差异像素数量必须为 0", policy.rule(18))
+        once = policy.with_edit_constraints("do it")
+        self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, once)
+        self.assertEqual(policy.with_edit_constraints(once), once)
+        analyse = policy.with_analyze_constraints("sys")
+        self.assertIn(policy.ANALYZE_PROMPT_CONSTRAINTS_ZH, analyse)
+        self.assertEqual(policy.with_analyze_constraints(analyse), analyse)
+
+    def test_every_analyze_request_carries_policy_constraints(self):
+        providers_mod._reset_edit_size_cache()
+        provider = RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
+        content = json.dumps({
+            "issue_type": "色块溢出", "region_text": "右下角", "bbox": [0.4, 0.4, 0.7, 0.7],
+            "interpretation": "右下角颜色溢出", "repair_instruction": "Fix the masked region only.",
+        }, ensure_ascii=False)
+        provider.session = FakeSession([chat_json_response(content)])
+        provider.analyze(self.orig, "右下角颜色溢出")
+        system_msg = provider.session.calls[0][2]["json"]["messages"][0]["content"]
+        self.assertIn(policy.ANALYZE_PROMPT_CONSTRAINTS_ZH, system_msg)
+
+    def test_every_edit_request_carries_policy_constraints(self):
+        providers_mod._reset_edit_size_cache()
+        provider = RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
+        png = make_edit_png_bytes(64)
+        ok_resp = FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]})
+        crop = make_synthetic_image(80, 80)
+        mask = np.zeros((80, 80), dtype=bool)
+        mask[20:60, 20:60] = True
+
+        # 带蒙版的常规路径
+        provider.session = FakeSession([ok_resp])
+        provider.edit(crop, mask, "Repair the masked region only.", "desc")
+        prompt = provider.session.calls[0][2]["data"]["prompt"]
+        self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, prompt)
+
+        # 中转站不支持蒙版时的纯提示词退化路径也必须带约束
+        providers_mod._reset_edit_size_cache()
+        reject_mask = FakeResponse(400, {"error": {"message": "mask is not supported for this model"}})
+        provider.session = FakeSession([reject_mask, ok_resp])
+        _out, mode_used = provider.edit(crop, mask, "Repair the masked region only.", "desc")
+        self.assertEqual(mode_used, "prompt_only_fallback")
+        self.assertEqual(len(provider.session.calls), 2)
+        self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, provider.session.calls[1][2]["data"]["prompt"])
+
+    def test_diff_report_zero_tolerance(self):
+        a = np.zeros((10, 10, 3), dtype=np.uint8)
+        b = a.copy()
+        mask = np.zeros((10, 10), dtype=bool)
+        mask[2:5, 2:5] = True
+        b[mask] = (10, 20, 30)
+        ok = imaging.diff_report(a, b, mask)
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["outside_changed_pixels"], 0)
+        self.assertEqual(ok["outside_max_abs_diff"], 0)
+        self.assertEqual(ok["inside_changed_pixels"], 9)
+        # 蒙版外哪怕 1 个像素、1 个色阶也不通过
+        b[0, 0, 1] = 1
+        bad = imaging.diff_report(a, b, mask)
+        self.assertFalse(bad["passed"])
+        self.assertEqual(bad["outside_changed_pixels"], 1)
+        self.assertEqual(bad["outside_max_abs_diff"], 1)
+
+    def test_generate_protection_gate_and_report(self):
+        oid, _ = self._load()
+        res = self.api.generate(oid, "d", "i", self.mask_spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        prot = res["result"]["protection"]
+        self.assertEqual(prot["outside_changed_pixels"], 0)
+        self.assertEqual(prot["outside_max_abs_diff"], 0)
+        self.assertGreater(prot["inside_changed_pixels"], 0)
+        self.assertTrue(prot["raw_space_preserved"])
+        self.assertEqual(prot["policy"], policy.POLICY_DOC)
+        self.assertEqual(self.api.meta[res["result"]["image"]["id"]]["protection"], prot)
+
+    def test_export_png_verification_passes_and_jpeg_flagged(self):
+        oid, _ = self._load(save_kwargs={"icc_profile": imaging.srgb_icc_bytes()})
+        rid = self.api.generate(oid, "d", "i", self.mask_spec)["result"]["image"]["id"]
+
+        png_path = os.path.join(self.tmp, "master.png")
+        r = self.api.export_image_path(rid, png_path, "png")
+        self.assertTrue(r["ok"], r.get("error"))
+        v = r["verification"]
+        self.assertTrue(v["passed"], v)
+        self.assertTrue(v["lossless_master"])
+        self.assertEqual(v["outside_changed_pixels"], 0)
+        self.assertEqual(v["outside_max_abs_diff"], 0)
+        self.assertGreater(v["inside_changed_pixels"], 0)
+        self.assertTrue(v["icc_identical"])
+        self.assertEqual(v["reasons"], [])
+
+        jpg_path = os.path.join(self.tmp, "share.jpg")
+        r2 = self.api.export_image_path(rid, jpg_path, "jpeg", 90)
+        self.assertTrue(r2["ok"], r2.get("error"))
+        v2 = r2["verification"]
+        self.assertFalse(v2["passed"])
+        self.assertFalse(v2["lossless_master"])
+        self.assertTrue(v2["reasons"])
+
+    @unittest.skipUnless(os.path.isfile(P3_ICM_PATH), "本机没有 Display P3 色彩配置文件")
+    def test_wide_gamut_source_keeps_original_icc_space_and_pixel_identity(self):
+        with open(P3_ICM_PATH, "rb") as fh:
+            p3_icc = fh.read()
+        orig_arr = np.asarray(self.orig).copy()
+        oid, _ = self._load(save_kwargs={"icc_profile": p3_icc}, name="p3.png")
+        self.assertEqual(self.api.meta[oid]["color"]["display_name"], "Display P3")
+        self.assertTrue(self.api.meta[oid]["color"]["working_converted"])
+        # 原生像素副本是原 P3 空间数值，不是 sRGB 工作图
+        self.assertTrue(np.array_equal(self.api.raw[oid], orig_arr))
+
+        res = self.api.generate(oid, "d", "i", self.mask_spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertTrue(res["result"]["protection"]["raw_space_preserved"])
+        rid = res["result"]["image"]["id"]
+        mask = imaging.rasterize_mask(self.orig.size, self.mask_spec)
+        raw_out = self.api.raw[rid]
+        self.assertTrue(np.array_equal(raw_out[~mask], orig_arr[~mask]))
+        self.assertFalse(np.array_equal(raw_out[mask], orig_arr[mask]))
+
+        out_path = os.path.join(self.tmp, "p3_master.png")
+        r = self.api.export_image_path(rid, out_path, "png")
+        self.assertTrue(r["ok"], r.get("error"))
+        v = r["verification"]
+        self.assertTrue(v["passed"], v)
+        self.assertEqual(v["outside_changed_pixels"], 0)
+        self.assertEqual(v["outside_max_abs_diff"], 0)
+        self.assertTrue(v["icc_identical"])
+        with Image.open(out_path) as im:
+            self.assertEqual(im.info.get("icc_profile"), p3_icc)
+            self.assertTrue(np.array_equal(np.asarray(im)[~mask], orig_arr[~mask]))
+
+    def test_exif_rotated_source_is_reported_not_preserved(self):
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        exif[0xA001] = 1
+        path = os.path.join(self.tmp, "rot.jpg")
+        self.orig.save(path, "JPEG", quality=95, exif=exif, icc_profile=imaging.srgb_icc_bytes())
+        loaded = self.api.load_image_path(path)
+        self.assertTrue(loaded["ok"], loaded.get("error"))
+        oid = loaded["image"]["id"]
+        self.assertNotIn(oid, self.api.raw)
+        res = self.api.generate(oid, "d", "i", self.mask_spec)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertFalse(res["result"]["protection"]["raw_space_preserved"])
+        rid = res["result"]["image"]["id"]
+        out_path = os.path.join(self.tmp, "rot_out.png")
+        r = self.api.export_image_path(rid, out_path, "png")
+        self.assertTrue(r["ok"], r.get("error"))
+        v = r["verification"]
+        self.assertFalse(v["passed"])
+        self.assertTrue(any("EXIF" in reason for reason in v["reasons"]))
+
+    def test_chained_versions_accumulate_write_mask(self):
+        oid, _ = self._load()
+        first = self.api.generate(oid, "d", "i", self.mask_spec)["result"]["image"]["id"]
+        second_spec = {"bbox": [0.1, 0.1, 0.3, 0.3], "strokes": [], "feather": 0.012}
+        second = self.api.generate(first, "d", "i", second_spec)["result"]["image"]["id"]
+        m1 = imaging.rasterize_mask(self.orig.size, self.mask_spec)
+        m2 = imaging.rasterize_mask(self.orig.size, second_spec)
+        self.assertTrue(np.array_equal(self.api.write_masks[second], m1 | m2))
+        self.assertEqual(self.api.root_of[second], oid)
+        out_path = os.path.join(self.tmp, "chain.png")
+        r = self.api.export_image_path(second, out_path, "png")
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertTrue(r["verification"]["passed"], r["verification"])
+
+
+# ---------------------------------------------------------------------------
+# 编辑层（docs/edit_layers_spec.md）
+# ---------------------------------------------------------------------------
+
+class CompositeEditsTests(unittest.TestCase):
+
+    def test_composite_no_edits_bitwise_equal(self):
+        orig = make_synthetic_image()
+        out = imaging.composite_edits(orig, [])
+        self.assertEqual(out.mode, "RGB")
+        self.assertEqual(out.size, orig.size)
+        self.assertTrue(np.array_equal(np.asarray(out), np.asarray(orig)))
+
+    def test_compute_patch_matches_blend_back(self):
+        orig = make_synthetic_image()
+        mask = imaging.rasterize_mask(orig.size, {"bbox": [0.35, 0.4, 0.7, 0.75], "strokes": []})
+        crop = imaging.make_edit_crop(orig, mask, [0.35, 0.4, 0.7, 0.75])
+        side = crop["size"][0]
+        rng = np.random.default_rng(5)
+        gen = Image.fromarray(rng.integers(0, 256, size=(side, side, 3), dtype=np.uint8), "RGB")
+        x0, y0, x1, y1 = crop["crop_box"]
+        for color_match in (False, True):
+            for poisson in (False, True):
+                patch = imaging.compute_patch(
+                    orig, gen, crop["crop_box"], mask, 0.02,
+                    color_match=color_match, poisson=poisson,
+                )
+                self.assertEqual(tuple(patch["bbox"]), (x0, y0, x1, y1))
+                self.assertEqual(patch["rgb"].dtype, np.float32)
+                self.assertEqual(patch["alpha"].dtype, np.float32)
+                self.assertEqual(patch["rgb"].shape, (y1 - y0, x1 - x0, 3))
+                self.assertEqual(patch["alpha"].shape, (y1 - y0, x1 - x0))
+                blend = imaging.blend_back(
+                    orig, gen, crop["crop_box"], mask, 0.02,
+                    color_match=color_match, poisson=poisson,
+                )
+                comp = imaging.composite_edits(orig, [patch])
+                diff = np.abs(
+                    np.asarray(blend, dtype=np.int16) - np.asarray(comp, dtype=np.int16)
+                ).max()
+                self.assertLessEqual(int(diff), 1)
+                self.assertTrue(np.array_equal(
+                    np.asarray(comp)[~mask], np.asarray(orig)[~mask]
+                ))
+
+
+class ColorEditProvider:
+    """离线可编程提供方：返回纯色生成图并记录每次调用的裁剪块。"""
+
+    def __init__(self, color=(200, 40, 40), mode: str = "masked_edit", fail_on_call: int = -1):
+        self.color = tuple(color)
+        self.mode = mode
+        self.fail_on_call = fail_on_call
+        self.calls: list[dict] = []
+
+    def edit(self, crop_pil, mask_crop_bool, instruction, description=""):
+        idx = len(self.calls)
+        self.calls.append({
+            "size": crop_pil.size,
+            "crop": crop_pil.copy(),
+            "instruction": instruction,
+            "description": description,
+            "mask_any": bool(np.asarray(mask_crop_bool).any()),
+        })
+        if self.fail_on_call >= 0 and idx == self.fail_on_call:
+            raise ProviderError("模拟生成失败")
+        return Image.new("RGB", crop_pil.size, self.color), self.mode
+
+
+class EditLayersBridgeTests(TempHomeCase):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.api = Api()
+        self.provider = ColorEditProvider()
+        self.api.provider_factory = lambda cfg: self.provider
+        self.orig = make_synthetic_image()
+        path = os.path.join(self.tmp, "orig.png")
+        self.orig.save(path, "PNG")
+        loaded = self.api.load_image_path(path)
+        self.assertTrue(loaded["ok"], loaded.get("error"))
+        self.orig_id = loaded["image"]["id"]
+
+    def _gen(self, spec, image_id=None, color=None, instruction="instr", description="desc", **kw):
+        if color is not None:
+            self.provider.color = tuple(color)
+        return self.api.generate(
+            image_id or self.orig_id, description, instruction, spec, **kw
+        )
+
+    def test_original_marked_locked_and_image_info_fields(self):
+        info = self.api.get_image(self.orig_id)["image"]
+        self.assertTrue(info["locked"])
+        self.assertTrue(info["is_original"])
+        self.assertIsNone(info["edit_id"])
+        self.assertEqual(info["root_id"], self.orig_id)
+        meta = self.api.meta[self.orig_id]
+        self.assertEqual(meta["edit_ids"], [])
+        self.assertEqual(meta["root_id"], self.orig_id)
+        self.assertEqual(self.api.root_of[self.orig_id], self.orig_id)
+        self.assertEqual(self.api.latest_by_root[self.orig_id], self.orig_id)
+
+        imported = self.api.import_image_dataurl(to_data_url(make_synthetic_image(64, 48)), "d.png")
+        self.assertTrue(imported["ok"], imported.get("error"))
+        iid = imported["image"]["id"]
+        self.assertTrue(imported["image"]["locked"])
+        self.assertTrue(imported["image"]["is_original"])
+        self.assertEqual(self.api.meta[iid]["edit_ids"], [])
+        self.assertEqual(self.api.root_of[iid], iid)
+        self.assertEqual(self.api.latest_by_root[iid], iid)
+
+    def test_two_generates_record_layers_and_list_edits(self):
+        spec1 = {"bbox": [0.05, 0.05, 0.3, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.6, 0.6, 0.85, 0.85], "strokes": [], "feather": 0.02}
+        r1 = self._gen(spec1, color=(220, 40, 40), instruction="i1", description="d1")
+        self.assertTrue(r1["ok"], r1.get("error"))
+        self.assertEqual(r1["result"]["edit_id"], "edit_001")
+        self.assertEqual(r1["result"]["overlaps"], [])
+        v1 = r1["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 220, 40), instruction="i2", description="d2")
+        self.assertTrue(r2["ok"], r2.get("error"))
+        self.assertEqual(r2["result"]["edit_id"], "edit_002")
+        self.assertEqual(r2["result"]["overlaps"], [])
+        v2 = r2["result"]["image"]["id"]
+
+        listed = self.api.list_edits(v2)
+        self.assertTrue(listed["ok"], listed.get("error"))
+        self.assertEqual(listed["root_id"], self.orig_id)
+        self.assertEqual(listed["original"]["id"], self.orig_id)
+        self.assertTrue(listed["original"]["locked"])
+        self.assertEqual(listed["original"]["width"], 320)
+        self.assertEqual(listed["original"]["height"], 240)
+        self.assertEqual([e["order"] for e in listed["edits"]], [1, 2])
+        self.assertEqual([e["label"] for e in listed["edits"]], ["修复 1", "修复 2"])
+        self.assertTrue(all(e["enabled"] for e in listed["edits"]))
+        self.assertTrue(all(e["needs_review"] is False for e in listed["edits"]))
+        self.assertEqual(listed["edits"][0]["instruction"], "i1")
+        self.assertEqual(listed["edits"][1]["feather"], 0.02)
+        self.assertEqual(listed["edits"][0]["mode_used"], "masked_edit")
+        for e in listed["edits"]:
+            self.assertEqual(len(e["bbox_px"]), 4)
+            self.assertTrue(all(isinstance(v, int) for v in e["bbox_px"]))
+
+        self.assertEqual(self.api.meta[v1]["edit_ids"], ["edit_001"])
+        self.assertEqual(self.api.meta[v1]["edit_id"], "edit_001")
+        self.assertEqual(self.api.meta[v1]["root_id"], self.orig_id)
+        self.assertEqual(self.api.meta[v2]["edit_ids"], ["edit_001", "edit_002"])
+        self.assertEqual(self.api.meta[v2]["edit_id"], "edit_002")
+        self.assertEqual(self.api.latest_by_root[self.orig_id], v2)
+        # 同一 root 下任意版本都能列出全部图层
+        listed_v1 = self.api.list_edits(v1)
+        self.assertTrue(listed_v1["ok"])
+        self.assertEqual(len(listed_v1["edits"]), 2)
+        unknown = self.api.list_edits("img_999")
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["error"], "找不到指定的图片版本")
+
+    def test_set_edit_enabled_recomposite_isolates_layers(self):
+        spec1 = {"bbox": [0.05, 0.05, 0.3, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.65, 0.6, 0.85, 0.85], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 40, 220))
+        v2 = r2["result"]["image"]["id"]
+
+        root_arr = np.asarray(self.orig)
+        v1_arr = np.asarray(self.api.images[v1])
+        v2_arr = np.asarray(self.api.images[v2])
+        mask1 = imaging.rasterize_mask(self.orig.size, spec1)
+        mask2 = imaging.rasterize_mask(self.orig.size, spec2)
+
+        res = self.api.set_edit_enabled("edit_002", False)
+        self.assertTrue(res["ok"], res.get("error"))
+        rr = res["result"]
+        self.assertEqual(rr["label"], "重新合成")
+        self.assertEqual(rr["mode_used"], "recomposite")
+        self.assertEqual(rr["elapsed_ms"], 0)
+        self.assertEqual(rr["note"], "已按启用的修复图层重新合成")
+        self.assertIsNone(rr["edit_id"])
+        self.assertEqual(rr["parent_id"], v2)
+        v3 = rr["image"]["id"]
+        self.assertEqual(rr["image"]["root_id"], self.orig_id)
+        self.assertIsNone(rr["image"]["edit_id"])
+        self.assertEqual(self.api.meta[v3]["edit_ids"], ["edit_001"])
+        self.assertEqual(self.api.latest_by_root[self.orig_id], v3)
+        v3_arr = np.asarray(self.api.images[v3])
+        self.assertTrue(np.array_equal(v3_arr[mask1], v1_arr[mask1]))
+        self.assertTrue(np.array_equal(v3_arr[mask2], root_arr[mask2]))
+        self.assertTrue(np.array_equal(v3_arr[~(mask1 | mask2)], root_arr[~(mask1 | mask2)]))
+        listed = self.api.list_edits(v3)
+        self.assertFalse(listed["edits"][1]["enabled"])
+
+        res2 = self.api.set_edit_enabled("edit_002", True)
+        self.assertTrue(res2["ok"], res2.get("error"))
+        v4 = res2["result"]["image"]["id"]
+        v4_arr = np.asarray(self.api.images[v4])
+        self.assertLessEqual(
+            int(np.abs(v4_arr.astype(np.int16) - v2_arr.astype(np.int16)).max()), 1
+        )
+        self.assertEqual(self.api.meta[v4]["edit_ids"], ["edit_001", "edit_002"])
+        self.assertEqual(self.api.latest_by_root[self.orig_id], v4)
+        bad = self.api.set_edit_enabled("edit_999", True)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "找不到这条修复记录")
+
+    def test_generate_overlap_ratio_and_needs_review_on_remove(self):
+        spec1 = {"bbox": [0.25, 0.25, 0.55, 0.55], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.35, 0.35, 0.65, 0.65], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 220, 40))
+        self.assertTrue(r2["ok"], r2.get("error"))
+        overlaps = r2["result"]["overlaps"]
+        self.assertEqual(len(overlaps), 1)
+        ov = overlaps[0]
+        self.assertEqual(ov["edit_id"], "edit_001")
+        self.assertEqual(ov["label"], "修复 1")
+        self.assertGreater(ov["ratio"], 0.2)
+        self.assertLessEqual(ov["ratio"], 1.0)
+        e1 = self.api.edits["edit_001"]
+        e2 = self.api.edits["edit_002"]
+        m1 = self.api._edit_hard_mask(e1, self.orig.size)
+        m2 = self.api._edit_hard_mask(e2, self.orig.size)
+        expected = round(float(np.count_nonzero(m1 & m2)) / float(np.count_nonzero(m2)), 3)
+        self.assertAlmostEqual(ov["ratio"], expected, places=3)
+        listed = self.api.list_edits(r2["result"]["image"]["id"])
+        self.assertEqual(listed["edits"][1]["overlaps"][0]["edit_id"], "edit_001")
+
+        rem = self.api.remove_edit("edit_001")
+        self.assertTrue(rem["ok"], rem.get("error"))
+        rr = rem["result"]
+        self.assertEqual(rr["label"], "重新合成")
+        self.assertEqual(rr["mode_used"], "recomposite")
+        self.assertEqual(rr["note"], "已按启用的修复图层重新合成")
+        self.assertEqual(rr["removed"], {"id": "edit_001", "label": "修复 1"})
+        self.assertIsNone(rr["edit_id"])
+        self.assertNotIn("edit_001", self.api.edits)
+        listed2 = self.api.list_edits(rr["image"]["id"])
+        self.assertEqual(len(listed2["edits"]), 1)
+        self.assertEqual(listed2["edits"][0]["id"], "edit_002")
+        self.assertTrue(listed2["edits"][0]["needs_review"])
+        bad = self.api.remove_edit("edit_001")
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "找不到这条修复记录")
+
+    def test_generate_from_old_version_disables_later_layers(self):
+        spec1 = {"bbox": [0.05, 0.05, 0.3, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.65, 0.6, 0.85, 0.85], "strokes": [], "feather": 0.012}
+        spec3 = {"bbox": [0.4, 0.05, 0.55, 0.2], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        self._gen(spec2, image_id=v1, color=(40, 40, 220))
+        r3 = self._gen(spec3, image_id=v1, color=(200, 200, 40))
+        self.assertTrue(r3["ok"], r3.get("error"))
+        self.assertEqual(r3["result"]["edit_id"], "edit_003")
+        self.assertEqual(r3["result"]["parent_id"], v1)
+        v3 = r3["result"]["image"]["id"]
+        listed = self.api.list_edits(v3)
+        by_id = {e["id"]: e for e in listed["edits"]}
+        self.assertTrue(by_id["edit_001"]["enabled"])
+        self.assertFalse(by_id["edit_002"]["enabled"])
+        self.assertTrue(by_id["edit_003"]["enabled"])
+        self.assertEqual(self.api.meta[v3]["edit_ids"], ["edit_001", "edit_003"])
+        self.assertEqual(self.api.meta[v3]["edit_id"], "edit_003")
+        mask2 = imaging.rasterize_mask(self.orig.size, spec2)
+        root_arr = np.asarray(self.orig)
+        v3_arr = np.asarray(self.api.images[v3])
+        self.assertTrue(np.array_equal(v3_arr[mask2], root_arr[mask2]))
+
+    def test_regenerate_edit_replaces_patch_with_lower_context(self):
+        spec1 = {"bbox": [0.25, 0.25, 0.55, 0.55], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.35, 0.35, 0.65, 0.65], "strokes": [], "feather": 0.012}
+        v1 = self._gen(
+            spec1, color=(220, 40, 40), instruction="i1", description="d1", color_match=False
+        )["result"]["image"]["id"]
+        r2 = self._gen(
+            spec2, image_id=v1, color=(40, 220, 40), instruction="i2", description="d2",
+            color_match=False,
+        )
+        self.assertTrue(r2["ok"], r2.get("error"))
+        old_layer = dict(self.api.edits["edit_002"])
+        old_rgb = old_layer["rgb"].copy()
+        old_alpha = old_layer["alpha"].copy()
+
+        self.provider.color = (40, 40, 220)
+        self.provider.calls.clear()
+        res = self.api.regenerate_edit("edit_002", instruction="new-instr", description="new-desc")
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(len(self.provider.calls), 1)
+        call = self.provider.calls[0]
+        self.assertEqual(call["instruction"], "new-instr")
+        self.assertEqual(call["description"], "new-desc")
+
+        lower_layer = self.api.edits["edit_001"]
+        expected_context = imaging.composite_edits(self.api.images[self.orig_id], [lower_layer])
+        mask2 = imaging.rasterize_mask(self.orig.size, old_layer["mask_spec"])
+        bounds = imaging.mask_bounds_normalized(mask2)
+        expected_crop = imaging.make_edit_crop(expected_context, mask2, bounds)["crop_pil"]
+        self.assertTrue(np.array_equal(np.asarray(call["crop"]), np.asarray(expected_crop)))
+
+        new_layer = self.api.edits["edit_002"]
+        self.assertEqual(new_layer["label"], "修复 2")
+        self.assertFalse(new_layer["needs_review"])
+        self.assertEqual(new_layer["instruction"], "new-instr")
+        self.assertEqual(new_layer["description"], "new-desc")
+        self.assertEqual(new_layer["feather"], 0.012)
+        self.assertEqual(tuple(new_layer["bbox"]), tuple(old_layer["bbox"]))
+        self.assertEqual(new_layer["mask_spec"], old_layer["mask_spec"])
+        self.assertFalse(np.array_equal(new_layer["rgb"], old_rgb))
+        self.assertTrue(np.array_equal(new_layer["alpha"], old_alpha))
+        self.assertEqual(new_layer["mode_used"], "masked_edit")
+        rr = res["result"]
+        self.assertEqual(rr["label"], "修复 2")
+        self.assertEqual(rr["note"], "已重新生成该区域（以上下层为上下文）")
+        self.assertEqual(rr["edit_id"], "edit_002")
+        self.assertEqual(rr["mode_used"], "masked_edit")
+        new_v = rr["image"]["id"]
+        self.assertEqual(new_layer["image_id"], new_v)
+        self.assertEqual(self.api.meta[new_v]["edit_id"], "edit_002")
+        self.assertEqual(self.api.meta[new_v]["edit_ids"], ["edit_001", "edit_002"])
+        self.assertEqual(self.api.latest_by_root[self.orig_id], new_v)
+        self.assertTrue(new_layer["overlaps"])
+        self.assertEqual(new_layer["overlaps"][0]["edit_id"], "edit_001")
+
+    def test_regenerate_failure_is_atomic(self):
+        spec1 = {"bbox": [0.25, 0.25, 0.55, 0.55], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.35, 0.35, 0.65, 0.65], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 220, 40))
+        self.assertTrue(r2["ok"])
+        layer = self.api.edits["edit_002"]
+        rgb_before = layer["rgb"].copy()
+        fields_before = {
+            k: layer[k]
+            for k in ("image_id", "instruction", "description", "needs_review", "enabled", "mode_used")
+        }
+        overlaps_before = [dict(o) for o in layer["overlaps"]]
+        snapshot = (
+            self.api.edit_counter,
+            self.api.repair_counter,
+            len(self.api.images),
+            self.api.latest_by_root[self.orig_id],
+        )
+        self.provider.fail_on_call = len(self.provider.calls)
+        res = self.api.regenerate_edit("edit_002", instruction="bad")
+        self.assertFalse(res["ok"])
+        self.assertIn("模拟生成失败", res["error"])
+        self.assertEqual(
+            (
+                self.api.edit_counter,
+                self.api.repair_counter,
+                len(self.api.images),
+                self.api.latest_by_root[self.orig_id],
+            ),
+            snapshot,
+        )
+        after = self.api.edits["edit_002"]
+        self.assertEqual({k: after[k] for k in fields_before}, fields_before)
+        self.assertTrue(np.array_equal(after["rgb"], rgb_before))
+        self.assertEqual(after["overlaps"], overlaps_before)
+        self.assertEqual(after["image_id"], fields_before["image_id"])
+
+    def test_regenerate_lower_marks_higher_overlapping_needs_review(self):
+        spec1 = {"bbox": [0.25, 0.25, 0.55, 0.55], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.35, 0.35, 0.65, 0.65], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 220, 40))
+        self.assertTrue(r2["ok"])
+        self.assertFalse(self.api.edits["edit_002"]["needs_review"])
+        self.provider.color = (10, 200, 200)
+        res = self.api.regenerate_edit("edit_001", instruction="regen")
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertFalse(self.api.edits["edit_001"]["needs_review"])
+        self.assertTrue(self.api.edits["edit_002"]["needs_review"])
+        listed = self.api.list_edits(res["result"]["image"]["id"])
+        self.assertFalse(listed["edits"][0]["needs_review"])
+        self.assertTrue(listed["edits"][1]["needs_review"])
+
+    def test_regenerate_disabled_layer_keeps_state_and_composite(self):
+        spec1 = {"bbox": [0.05, 0.05, 0.3, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.65, 0.6, 0.85, 0.85], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        self._gen(spec2, image_id=v1, color=(40, 40, 220))
+        disabled = self.api.set_edit_enabled("edit_002", False)
+        self.assertTrue(disabled["ok"], disabled.get("error"))
+        self.provider.color = (10, 200, 10)
+        res = self.api.regenerate_edit("edit_002")
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertFalse(self.api.edits["edit_002"]["enabled"])
+        new_v = res["result"]["image"]["id"]
+        self.assertEqual(self.api.meta[new_v]["edit_ids"], ["edit_001"])
+        expected = imaging.composite_edits(self.api.images[self.orig_id], [self.api.edits["edit_001"]])
+        self.assertTrue(np.array_equal(np.asarray(self.api.images[new_v]), np.asarray(expected)))
+        self.assertEqual(self.api.edits["edit_002"]["image_id"], new_v)
+
+    def test_check_edits_flags_and_readonly(self):
+        flat = Image.new("RGB", (200, 200), (120, 120, 120))
+        path = os.path.join(self.tmp, "flat.png")
+        flat.save(path, "PNG")
+        api = Api()
+        provider = ColorEditProvider(color=(220, 30, 30))
+        api.provider_factory = lambda cfg: provider
+        loaded = api.load_image_path(path)
+        self.assertTrue(loaded["ok"], loaded.get("error"))
+        oid = loaded["image"]["id"]
+        spec1 = {"bbox": [0.1, 0.1, 0.35, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.6, 0.6, 0.85, 0.85], "strokes": [], "feather": 0.012}
+        spec3 = {"bbox": [0.1, 0.65, 0.35, 0.9], "strokes": [], "feather": 0.012}
+        r1 = api.generate(oid, "d", "i", spec1, color_match=False)
+        self.assertTrue(r1["ok"], r1.get("error"))
+        provider.color = (120, 120, 120)
+        r2 = api.generate(r1["result"]["image"]["id"], "d", "i", spec2, color_match=False)
+        self.assertTrue(r2["ok"], r2.get("error"))
+        r3 = api.generate(r2["result"]["image"]["id"], "d", "i", spec3, color_match=False)
+        self.assertTrue(r3["ok"], r3.get("error"))
+        r4 = api.set_edit_enabled("edit_003", False)
+        self.assertTrue(r4["ok"], r4.get("error"))
+        vid = r4["result"]["image"]["id"]
+
+        def state():
+            return (
+                len(api.images), len(api.edits), api.edit_counter, api.repair_counter,
+                api.latest_by_root[oid], api.edits["edit_001"]["enabled"],
+                api.edits["edit_003"]["enabled"],
+            )
+
+        before = state()
+        qa = api.check_edits(vid)
+        self.assertTrue(qa["ok"], qa.get("error"))
+        self.assertEqual([row["edit_id"] for row in qa["edits"]], ["edit_001", "edit_002", "edit_003"])
+        by_id = {row["edit_id"]: row for row in qa["edits"]}
+        self.assertEqual(by_id["edit_001"]["flag"], "check")
+        self.assertIsInstance(by_id["edit_001"]["seam_delta"], float)
+        self.assertGreater(by_id["edit_001"]["seam_delta"], 15.0)
+        self.assertEqual(by_id["edit_002"]["flag"], "ok")
+        self.assertLessEqual(by_id["edit_002"]["seam_delta"], 15.0)
+        self.assertEqual(by_id["edit_003"]["flag"], "skip")
+        self.assertIsNone(by_id["edit_003"]["seam_delta"])
+        self.assertIsNone(by_id["edit_003"]["noise_ratio"])
+        self.assertEqual(state(), before)
+        unknown = api.check_edits("img_999")
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["error"], "找不到指定的图片版本")
+
+    def test_undo_to_old_version_then_toggle_matches_displayed_version(self):
+        """模拟前端撤销：后端不收到“撤销”调用，界面回显旧版本后图层列表/自检/开关都应基于该版本。"""
+        spec1 = {"bbox": [0.05, 0.05, 0.30, 0.35], "strokes": [], "feather": 0.012}
+        spec2 = {"bbox": [0.65, 0.60, 0.85, 0.85], "strokes": [], "feather": 0.012}
+        v1 = self._gen(spec1, color=(220, 40, 40))["result"]["image"]["id"]
+        r2 = self._gen(spec2, image_id=v1, color=(40, 40, 220))
+        v2 = r2["result"]["image"]["id"]
+
+        # 用户取消勾选“修复 2” -> 新版本 v3（只剩 edit_001）
+        r3 = self.api.set_edit_enabled("edit_002", False)
+        self.assertTrue(r3["ok"], r3.get("error"))
+        v3 = r3["result"]["image"]["id"]
+        self.assertFalse(self.api.edits["edit_002"]["enabled"])
+
+        # 前端 Ctrl+Z 回到 v2：后端状态不变，只是界面重新显示 v2
+        listed_v2 = self.api.list_edits(v2)
+        self.assertEqual([e["enabled"] for e in listed_v2["edits"]], [True, True])
+        self.assertEqual([e["enabled"] for e in self.api.list_edits(v3)["edits"]], [True, False])
+        qa_v2 = {row["edit_id"]: row for row in self.api.check_edits(v2)["edits"]}
+        self.assertTrue(qa_v2["edit_002"]["enabled"])
+        self.assertNotEqual(qa_v2["edit_002"]["flag"], "skip")
+        qa_v3 = {row["edit_id"]: row for row in self.api.check_edits(v3)["edits"]}
+        self.assertEqual(qa_v3["edit_002"]["flag"], "skip")
+
+        # 在显示 v2 的状态下点掉“修复 1”：应以 v2 的启用集合为起点，结果 = 原图 + 修复 2
+        r4 = self.api.set_edit_enabled("edit_001", False, base_image_id=v2)
+        self.assertTrue(r4["ok"], r4.get("error"))
+        v4 = r4["result"]["image"]["id"]
+        self.assertEqual(r4["result"]["parent_id"], v2)
+        self.assertEqual(self.api.meta[v4]["edit_ids"], ["edit_002"])
+        self.assertTrue(self.api.edits["edit_002"]["enabled"])
+        self.assertFalse(self.api.edits["edit_001"]["enabled"])
+        expected = imaging.composite_edits(self.orig, [self.api.edits["edit_002"]])
+        self.assertTrue(np.array_equal(np.asarray(self.api.images[v4]), np.asarray(expected)))
+        listed_v4 = self.api.list_edits(v4)
+        self.assertEqual([e["enabled"] for e in listed_v4["edits"]], [False, True])
+
+        # 再次模拟撤销到 v2 后直接“继续修下一处”生成：应保留 v2 的两层并追加新层
+        r5 = self._gen(
+            {"bbox": [0.40, 0.10, 0.55, 0.25], "strokes": [], "feather": 0.012},
+            image_id=v2, color=(40, 180, 40),
+        )
+        self.assertTrue(r5["ok"], r5.get("error"))
+        v5 = r5["result"]["image"]["id"]
+        self.assertEqual(self.api.meta[v5]["edit_ids"], ["edit_001", "edit_002", "edit_003"])
+        self.assertTrue(all(e["enabled"] for e in self.api.list_edits(v5)["edits"]))
+
+        # 撤销到 v2 后删除 edit_002：结果 = 原图 + 修复 1
+        r6 = self.api.remove_edit("edit_002", base_image_id=v2)
+        self.assertTrue(r6["ok"], r6.get("error"))
+        v6 = r6["result"]["image"]["id"]
+        self.assertEqual(self.api.meta[v6]["edit_ids"], ["edit_001"])
+
+        # 基准版本不属于同一张原图 / 不存在 -> 明确中文错误且不改状态
+        other = self.api.import_image_dataurl(to_data_url(make_synthetic_image(64, 48)), "other.png")
+        self.assertTrue(other["ok"])
+        bad_root = self.api.set_edit_enabled("edit_001", False, base_image_id=other["image"]["id"])
+        self.assertFalse(bad_root["ok"])
+        self.assertIn("不属于这张原图", bad_root["error"])
+        bad_missing = self.api.set_edit_enabled("edit_001", False, base_image_id="img_999")
+        self.assertFalse(bad_missing["ok"])
+        self.assertEqual(bad_missing["error"], "找不到指定的图片版本")
 
 
 if __name__ == "__main__":

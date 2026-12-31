@@ -18,6 +18,8 @@ SHOTS = [
     ("settings", "?preview=1&state=confirm&settings=1", (1440, 900)),
     ("confirm_1120", "?preview=1&state=confirm", (1120, 720)),
     ("result_1120", "?preview=1&state=result", (1120, 720)),
+    ("confirm_zoom", "?preview=1&state=confirm&zoom=200", (1440, 900)),
+    ("result_peek", "?preview=1&state=result&peek=1", (1440, 900)),
 ]
 
 

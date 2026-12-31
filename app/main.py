@@ -63,16 +63,36 @@ def run_selftest(out_path: str) -> int:
 
             mask_spec = {"bbox": analysis["bbox"], "strokes": [], "feather": 0.012}
             generated = api.generate(image["id"], description, analysis["repair_instruction"], mask_spec, True, False)
-            report["steps"].append({"step": "generate(offline stub)", "ok": bool(generated.get("ok")), "mode": (generated.get("result") or {}).get("mode_used")})
+            result = generated.get("result") or {}
+            protection = result.get("protection") or {}
+            protection_ok = (
+                protection.get("outside_changed_pixels") == 0
+                and protection.get("outside_max_abs_diff") == 0
+            )
+            report["steps"].append({
+                "step": "generate(offline stub)",
+                "ok": bool(generated.get("ok")) and protection_ok,
+                "mode": result.get("mode_used"),
+                "protection": protection,
+            })
             if not generated.get("ok"):
                 raise RuntimeError(str(generated.get("error")))
-            result = generated["result"]
+            if not protection_ok:
+                raise RuntimeError("原图保护门禁未通过：蒙版外出现差异像素")
 
             out_png = os.path.join(tmp, "selftest_out.png")
             exported = api.export_image_path(result["image"]["id"], out_png, "png", 95)
-            report["steps"].append({"step": "export_image_path", "ok": bool(exported.get("ok")), "size": os.path.getsize(out_png) if os.path.isfile(out_png) else 0})
+            verification = exported.get("verification") or {}
+            report["steps"].append({
+                "step": "export_image_path",
+                "ok": bool(exported.get("ok")) and bool(verification.get("passed")),
+                "size": os.path.getsize(out_png) if os.path.isfile(out_png) else 0,
+                "verification": verification,
+            })
             if not exported.get("ok"):
                 raise RuntimeError(str(exported.get("error")))
+            if not verification.get("passed"):
+                raise RuntimeError("导出后逐像素校验未通过：" + "；".join(verification.get("reasons") or []))
 
             report["size"] = [result["image"]["width"], result["image"]["height"]]
             report["ok"] = all(s.get("ok") for s in report["steps"])
