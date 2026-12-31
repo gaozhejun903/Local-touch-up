@@ -563,7 +563,6 @@ MSE = S 内所有通道差值平方的平均值
 ## 七、延伸阅读
 
 - [局部图片替换与选区外原色保护工作流规范](./局部图片替换与选区外原色保护工作流规范.md)保留了灯带顶点、原始文件哈希和复验代码。
-- [LocalRetouch 的 17 项修图实现与画质保护](./LocalRetouch_仅用ChatGPT生图的17项修图实现与画质保护.md)列出了人像、光效、内容移除等不同场景的实现建议。
 - [Adobe 对指定和转换颜色配置的说明](https://helpx.adobe.com/photoshop/desktop/adjust-color/color-profiles/change-color-profile-for-documents.html)可用于排查 RGB 数值相同但颜色不同的问题。
 - [Adobe 的选区羽化说明](https://helpx.adobe.com/photoshop/desktop/make-selections/refine-modify-selections/define-feathered-edges.html)与[边缘杂色处理说明](https://helpx.adobe.com/uk/photoshop/desktop/make-selections/refine-modify-selections/fringe-pixels-around-a-selection.html)可用于检查接缝。向内限制写入仍需单独使用授权蒙版。
 - [W3C PNG 规范](https://www.w3.org/TR/png/)和[Adobe 的图像压缩方式说明](https://helpx.adobe.com/photoshop/desktop/save-and-export/export-files-to-different-formats/file-compression-in-photoshop.html)可用于核对无损编码和颜色信息的保存方式。
