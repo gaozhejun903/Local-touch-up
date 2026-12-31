@@ -11,7 +11,7 @@ URL = INDEX.as_uri()
 def main() -> int:
     errors, failed = [], []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(channel='chrome' if not Path(p.chromium.executable_path).is_file() else None, args=['--disable-gpu'])
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.on("console", lambda m: errors.append(("console", m.text)) if m.type == "error" else None)
         page.on("pageerror", lambda e: errors.append(("pageerror", str(e))))

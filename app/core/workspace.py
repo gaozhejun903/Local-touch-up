@@ -90,6 +90,9 @@ class Workspace:
                 stream.write(data)
         overlay = Image.new("RGBA", size, (15, 134, 255, 0))
         overlay.putalpha(Image.fromarray(mask.astype(np.uint8) * 126))
+        if spec.get("protect"):
+            lock=imaging.rasterize_mask(size,spec["protect"])
+            overlay.paste((255,145,40,165),mask=Image.fromarray(lock))
         overlay.thumbnail((1800, 1800))
         return dict(
             ok=True,
@@ -181,7 +184,11 @@ class Workspace:
             and color["icc"] == self.meta[iid]["color"].get("icc")
         ):
             native = color["_raw_pixels"][y:b, x:r].copy()
+        from .retouch import source_record
+        if direct and native is None:
+            raise ValueError("直接替换需要原尺寸、相同 ICC、无位移和柔化的补丁，请关闭直接替换")
         return dict(
+            source=source_record(patch,box),
             patch=result,
             native=native,
             tiles=1,
@@ -256,7 +263,7 @@ class Workspace:
         return dict(ok=True, path=str(target))
 
     @safe
-    def save_project(self, image_id, path=None):
+    def save_project(self, image_id, path=None, keep_sources=True):
         root = self.root_of[image_id]
         if root not in self.raw:
             raise ValueError("此源图无法保存为原生 RGB 工程")
@@ -290,6 +297,7 @@ class Workspace:
                     layers=[],
                     task=meta.get("task"),
                 )
+                saved=set()
                 for i, layer in enumerate(sorted(layers, key=lambda l: l["order"])):
                     row = {
                         k: layer[k]
@@ -312,6 +320,16 @@ class Workspace:
                         enabled=layer["id"] in enabled,
                         mask_sha256=layer["mask_spec"]["mask_sha256"],
                     )
+                    if keep_sources and layer.get("source"):
+                        rec=layer["source"]
+                        sha=rec["sha256"]
+                        row["source_ref"]=dict(box=rec["box"],sha256=sha)
+                        if rec.get("protected"):
+                            row["protected_sha256"]=guard.sha(rec["protected"])
+                            z.writestr(f"{i}/protected.png",rec["protected"])
+                        if sha not in saved:
+                            z.writestr(f"sources/{sha}.png",rec["data"])
+                            saved.add(sha)
                     z.writestr(f"{i}/mask.png", layer["mask_spec"]["mask_png"])
                     for key in ("alpha", "rgb", "native"):
                         if layer.get(key) is not None:
@@ -378,6 +396,24 @@ class Workspace:
                     ):
                         raise ValueError("工程补丁数据不合法")
                     layer[key] = a
+                if row.get("source_ref"):
+                    from .retouch import load_source
+                    ref=row["source_ref"]
+                    sha=ref["sha256"]
+                    if len(sha)!=64 or any(c not in "0123456789abcdef" for c in sha):
+                        raise ValueError("补丁引用不合法")
+                    name=f"sources/{sha}.png"
+                    if name in z.namelist():
+                        if list(ref["box"])!=list(row["bbox"]):
+                            raise ValueError("源补丁坐标不符")
+                        layer["source"]=dict(box=ref["box"],sha256=sha,data=z.read(name))
+                        load_source(layer["source"])
+                        if row.get("protected_sha256"):
+                            protected=z.read(f"{i}/protected.png")
+                            if guard.sha(protected)!=row["protected_sha256"]:
+                                raise ValueError("工程保护区域校验失败")
+                            guard.read_mask(protected,(r-x,b-y))
+                            layer["source"]["protected"]=protected
                 if layer["alpha"][~mask[y:b, x:r]].any():
                     raise ValueError("工程补丁超出冻结蒙版")
                 self.edit_counter += 1

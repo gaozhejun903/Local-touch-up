@@ -11,6 +11,7 @@ import base64
 from . import guard, film
 from .optimizer import Photo
 from .workspace import Workspace
+from .retouch import Retouch, source_record
 import os
 import time
 from pathlib import Path
@@ -95,7 +96,7 @@ def _fmt_extension(fmt: str) -> tuple[str, str]:
     raise ValueError(f"不支持的导出格式：{fmt}")
 
 
-class Api(Workspace, Photo, film.FilmAPI):
+class Api(Retouch, Workspace, Photo, film.FilmAPI):
     """pywebview JS API 实现。config_dir 为空时按环境变量或 D 盘运行目录解析。"""
 
     def __init__(self, config_dir: Optional[str] = None) -> None:
@@ -104,6 +105,7 @@ class Api(Workspace, Photo, film.FilmAPI):
         self.global_masks = {}
         self.limits = {}
         self.jobs = {}
+        self.fusions = {}
         self.film_counter = 0
         self.film = film
         self.images: dict[str, Image.Image] = {}
@@ -468,6 +470,7 @@ class Api(Workspace, Photo, film.FilmAPI):
             "crop_side": crop_side,
             "feather": feather_v,
             "crop_box": crop_box,
+            "source": source_record(gen_fit,crop_box),
             "transform": {"crop_box": list(crop_box), "tiles":tile_info},
         }
 
@@ -594,7 +597,9 @@ class Api(Workspace, Photo, film.FilmAPI):
                     converted = imaging.srgb_to_profile(result_img, root_color["icc"])
                     new_raw = root_raw.copy()
                     if isinstance(combined_mask, np.ndarray) and combined_mask.any():
-                        new_raw[combined_mask] = np.asarray(converted, dtype=np.uint8)[combined_mask]
+                        # Leave untouched boundary pixels in the native ICC representation.
+                        changed = combined_mask & np.any(np.asarray(result_img) != np.asarray(self.images[root_id]), axis=2)
+                        new_raw[changed] = np.asarray(converted, dtype=np.uint8)[changed]
                     raw_preserved = True
                 except Exception as exc:  # noqa: BLE001
                     new_raw = None
@@ -688,7 +693,10 @@ class Api(Workspace, Photo, film.FilmAPI):
         color_match: bool = True,
         poisson: bool = False,
     ) -> dict:
-        """按蒙版局部重绘，记录为补丁层，并由原图按启用层重新合成新版本。"""
+        return self._generate(image_id,description,instruction,mask,color_match,poisson)
+
+    def _generate(self,image_id,description,instruction,mask,color_match,poisson,synth=None):
+        """只接受内部验收的候选，外部桥接无法传入合成数组。"""
         try:
             started = time.perf_counter()
             if image_id not in self.images:
@@ -717,9 +725,9 @@ class Api(Workspace, Photo, film.FilmAPI):
                 feather = 0.012
             feather = max(0.0, min(0.2, feather))
 
-            if local_patch:
+            if synth is None and local_patch:
                 synth = self._local_patch(image_id, mask_arr, local_patch, feather, color_match, poisson)
-            else:
+            elif synth is None:
                 synth = self._synthesize_patch(context_img, mask_arr, description, instruction,
                                                feather, color_match=bool(color_match), poisson=bool(poisson))
             patch = synth["patch"]
@@ -806,6 +814,7 @@ class Api(Workspace, Photo, film.FilmAPI):
             if synth.get("native") is not None:
                 layer["native"] = synth["native"]
             layer["transform"] = synth.get("transform", {})
+            layer["source"] = synth.get("source")
             combined_mask = mask_arr.copy()
             for layer_e in old_enabled:
                 combined_mask |= self._layer_mask(layer_e, (rw, rh))
@@ -821,6 +830,10 @@ class Api(Workspace, Photo, film.FilmAPI):
             }
 
             note = _NOTE_BY_MODE.get(mode_used, "已完成局部修复")
+            if layer["transform"].get("fusion"):
+                report=layer["transform"]["fusion"]
+                note = f"融合 {report['candidate']} · 选区外差异为 0，请放大复核边缘"
+                elapsed_ms += report["elapsed_ms"]
             if mode_used != "demo_local" and tiles_used > 1:
                 note = f"{note}（原分辨率分 {tiles_used} 块重绘）"
             parent_name = str(parent_meta.get("name") or f"{image_id}.png")
@@ -904,6 +917,7 @@ class Api(Workspace, Photo, film.FilmAPI):
                     "label": e.get("label", ""),
                     "enabled": (e["id"] in effective_ids) if effective_ids is not None else bool(e.get("enabled")),
                     "needs_review": bool(e.get("needs_review")),
+                    "can_reblend": bool(e.get("source")),
                     "transform": e.get("transform", {}),
                     "mask_sha256": (e.get("mask_spec") or {}).get("mask_sha256"),
                     "bbox_px": [int(v) for v in e.get("bbox", [])],
@@ -1071,6 +1085,7 @@ class Api(Workspace, Photo, film.FilmAPI):
             staged = dict(layer)
             staged.pop("native", None)
             staged["transform"] = synth.get("transform", {})
+            staged["source"] = synth.get("source")
             staged.update({
                 "bbox": [int(v) for v in patch["bbox"]],
                 "rgb": patch["rgb"],

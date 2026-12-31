@@ -80,7 +80,7 @@ window.setupStudio = function (tools) {
     toast('已保存分层 PSD '+r.path,'ok');
   });
   bind('saveProject',async()=>{
-    const r = await call('save_project',current().id);
+    const r = await call('save_project',current().id,null,$('keepSources').checked);
     toast('已保存工程 '+r.path,'ok');
   });
   bind('nativeView',async()=>{
@@ -111,6 +111,8 @@ window.setupStudio = function (tools) {
     S.maskSpec = {bbox:S.hintBox,strokes:[],feather:.012};
     S.tool='rect';
     setState('confirm');
+    fusion.setRoute('adobe');
+    $('instrInput').value=$('descInput').value;
   });
   bind('exportCurrent',onExport);
   bind('polygon',()=>{
@@ -138,19 +140,20 @@ window.setupStudio = function (tools) {
     $('btnGenerate').textContent='开始修复';
     $('assume').checked=false;
   }
-  bind('patchOff',clearPatch);
+  bind('patchOff',()=>{clearPatch();fusion.sync();});
   bind('patchIn',async()=>{
     const r = await call('choose_patch',S.baseId);
     patch = {id:S.baseId,token:r.token};
+    $('dx').value=$('dy').value=$('blur').value='0';$('scale').value='1';$('fitPatch').checked=false;
     $('patchFields').hidden=false;
     $('patchThumb').src=r.preview;
     $('patchInfo').textContent=r.size.join(' × ')+' · '+r.profile;
-    $('btnGenerate').textContent='合成本地补丁';
+    fusion.sync();
     $('assume').checked=false;
     $('assume').parentElement.hidden=r.tagged;
   });
   const patchOptions = ()=>patch?.id===S.baseId ? {
-    token:patch.token,dx:+$('dx').value,dy:+$('dy').value,scale:+$('scale').value,blur:+$('blur').value,
+    token:patch.token,photoshop:$('route').value==='adobe',dx:+$('dx').value,dy:+$('dy').value,scale:+$('scale').value,blur:+$('blur').value,
     assume_srgb:$('assume').checked,fit:$('fitPatch').checked,direct:$('direct').checked
   } : null;
   function draw(ctx,w,h) {
@@ -300,7 +303,7 @@ window.setupStudio = function (tools) {
     '<div class="studio-row"><button id="lock" class="btn ghost small">锁定区域 PNG</button><button class="btn quiet small" id="resetAreas">重选</button></div>'+
     '<p class="hint" id="regionInfo"></p><button id="sample" class="btn primary">分析与取样</button></fieldset>'+
     '<fieldset id="photoChoose" hidden><div id="sampleList"></div><div id="tileInfo"></div>'+
-    '<label id="approval" hidden><input type="checkbox" id="approve"> 同意本轮向所示域名发送上述材料</label>'+
+    '<label id="approval" hidden><input type="checkbox" id="approve"> 同意本轮通过 Codex CLI 向 ChatGPT 发送上述材料</label>'+
     '<button class="btn primary" id="trial">局部试算</button><div id="choicePanel" hidden>'+
     '<div class="studio-row" id="candidates"></div><label>同步放大<select id="zoomTile" class="field"><option value="1">100%</option><option value="2">200%</option></select></label>'+
     '<button class="btn ghost" id="review">在线复核候选</button>'+
@@ -447,5 +450,8 @@ window.setupStudio = function (tools) {
   }
   all('.photo-tool').forEach(btn=>btn.onclick=()=>openPhoto().catch(e=>say(e.message)));
   bind('photoPick',async()=>{const r=await call('pick_image');applyImage(r.image);await openPhoto();});
-  return {draw,patchOptions,openFilm,clearPatch};
+  const fusion=window.setupFusion({S,call,bind,toast,applyImage,clearPatch,acceptResult:result=>{
+    active=current();return accept(result,session);
+  }});
+  return {draw,patchOptions,openFilm,clearPatch,fusion};
 };

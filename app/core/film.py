@@ -292,6 +292,8 @@ def film_status():
         papers=0,
         methods=[],
     )
+    if os.getenv("LOCALRETOUCH_NO_GPU") == "1":
+        return dict(result, reason="当前会话已关闭本机 GPU，胶片模拟暂停。")
     try:
         cat = load_catalog()
         h = get_host()
@@ -324,6 +326,8 @@ def render_film(
     timeout=180.0,
     keep_session=False,
 ):
+    if os.getenv("LOCALRETOUCH_NO_GPU") == "1":
+        raise FilmEngineError("engine_unavailable", "已关闭本机 GPU")
     cat = load_catalog()
     films = {s["id"]: s for s in cat["films"]}
     if film_stock not in films:

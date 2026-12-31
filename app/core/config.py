@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-PROJECT = Path(r"D:\HDU\photo_app\photo-data")
+
 MODEL = "gpt-6.2-sol"
 EFFORT = "high"
 
@@ -33,6 +33,9 @@ def get_config_dir(config_dir: Optional[str | os.PathLike] = None) -> Path:
             base = Path(__file__).resolve().parents[2]
         return (base if base.drive.upper()=="D:" else Path("D:/LocalRetouch")) / "runtime"
     return Path.home() / ".localretouch"
+
+
+PROJECT = get_config_dir() / "photo-data"
 
 
 def load_config(config_dir=None):

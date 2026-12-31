@@ -16,7 +16,7 @@ def main():
     with tempfile.TemporaryDirectory() as td, sync_playwright() as pw:
         os.environ["LOCALRETOUCH_HOME"] = td
         api = Api(td)
-        browser = pw.chromium.launch(channel=os.environ.get("LR_BROWSER", "chrome"))
+        browser = pw.chromium.launch(channel=os.environ.get("LR_BROWSER", "chrome"),args=["--disable-gpu"])
         page = browser.new_page(viewport=dict(width=1440, height=920))
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))

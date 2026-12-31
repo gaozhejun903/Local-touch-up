@@ -330,11 +330,11 @@
   /* ------------------------------ 桥接等待 ------------------------------ */
   function waitForRealApi(timeout) {
     return new Promise((resolve) => {
-      if (window.pywebview && window.pywebview.api) { resolve(window.pywebview.api); return; }
+      if (typeof window.pywebview?.api?.bootstrap === "function") { resolve(window.pywebview.api); return; }
       let done = false;
       const finish = (api) => { if (!done) { done = true; clearInterval(timer); clearTimeout(guard); resolve(api || null); } };
-      window.addEventListener('pywebviewready', () => { if (window.pywebview && window.pywebview.api) finish(window.pywebview.api); });
-      const timer = setInterval(() => { if (window.pywebview && window.pywebview.api) finish(window.pywebview.api); }, 60);
+      window.addEventListener('pywebviewready', () => { if (typeof window.pywebview?.api?.bootstrap === "function") finish(window.pywebview.api); });
+      const timer = setInterval(() => { if (typeof window.pywebview?.api?.bootstrap === "function") finish(window.pywebview.api); }, 60);
       const guard = setTimeout(() => finish((window.pywebview && window.pywebview.api) || null), timeout);
     });
   }
@@ -380,8 +380,17 @@
   let studio;
   function setState(st) {
     document.getElementById('nativeView').hidden=!S.image;
-    if(st==='describe'||st==='empty') studio?.clearPatch();
+    if(st==='describe'||st==='empty'){
+      studio?.clearPatch();
+      studio?.fusion.setRoute('codex');
+    }
+    if(S.state!==st) {
+      const panel=document.querySelector('[data-for="'+st+'"]');
+      if(panel) panel.scrollTop=0;
+    }
+    document.getElementById('receipt').hidden=true;
     if(st==='confirm' && S.api?.confirm_limit) S.api.confirm_limit(S.baseId,S.hintBox);
+    if(st==='confirm') studio?.fusion.sync();
     if (S.peeking) {
       S.peeking = false;
       document.body.classList.remove('peeking');
@@ -788,6 +797,7 @@
       comparePos: S.comparePos,
       desc: el.descInput.value,
       instr: el.instrInput.value,
+      route: document.getElementById('route').value,
     });
     if (opts && opts.state) snap.state = opts.state;
     if (opts && opts.feather != null) snap.maskSpec.feather = opts.feather;
@@ -844,7 +854,12 @@
     renderLeft();
     renderHistory();
     setState(s.state);
-    if (s.state === 'confirm') el.instrInput.value = s.instr || '';
+    if (s.state === 'confirm') {
+      el.instrInput.value=s.instr||'';
+      if(s.route && s.route!==document.getElementById('route').value){
+        studio.clearPatch();studio.fusion.setRoute(s.route);
+      }
+    }
     if (s.state === 'result' && S.result) {
       refreshEdits(S.result.image.id);
     } else {
@@ -982,7 +997,13 @@
       del.disabled = locked;
       del.setAttribute('aria-label', '删除 ' + (item.label || item.id));
       del.addEventListener('click', (ev) => { ev.stopPropagation(); onRemoveEdit(item.id); });
-      actions.appendChild(regen);
+      if(item.can_reblend && item.enabled && !S.mock) {
+        const blend=document.createElement('button');
+        blend.className='layer-regen';blend.textContent='重新融合';blend.disabled=locked;
+        blend.onclick=()=>studio.fusion.reblend(item);
+        actions.appendChild(blend);
+      }
+      if(item.mode_used!=='local_patch')actions.appendChild(regen);
       actions.appendChild(del);
 
       li.appendChild(chk);
@@ -1338,7 +1359,10 @@
   async function onGenerate() {
     if (S.busy) return;
     if (!S.baseId) return;
-    const patch = studio.patchOptions();
+    const route=document.getElementById('route').value;
+    const patch = route==='codex'?null:studio.patchOptions();
+    if(route!=='codex'&&!patch){toast('请先导入补丁文件','warn');return;}
+    const preview=!S.mock && !patch?.direct && document.getElementById('blendMode').value!=='legacy';
     if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
       return;
@@ -1349,14 +1373,15 @@
     S.busy = true;
     setState('generating');
     try {
-      if (!S.mock) await S.api.confirm_limit(S.baseId,S.hintBox);
-      const r = await S.api.generate(S.baseId, description, instruction, {
-        ...S.maskSpec, patch, limit:S.hintBox,
-        feather: Number(el.featherRange.value),
-      }, S.colorMatch, S.poisson);
+      if (!S.mock) {const confirmed=await S.api.confirm_limit(S.baseId,S.hintBox);if(!confirmed.ok) throw Error(confirmed.error);}
+      const spec={...S.maskSpec,patch,limit:S.hintBox,feather:Number(el.featherRange.value)};
+      el.loadingText.textContent=patch?'正在读取补丁…':'正在生成局部补丁…';
+      const r=preview ? await studio.fusion.preview(S.baseId,spec,description,instruction)
+        : await S.api.generate(S.baseId,description,instruction,spec,S.colorMatch,S.poisson);
+      if(preview&&!r){setState('confirm');el.instrInput.value=instruction;return;}
       if (!r || !r.ok) {
         toast((r && r.error) || '修复失败', 'error');
-        setState('confirm');
+        setState('confirm');el.instrInput.value=instruction;
         return;
       }
       S.result = r.result;
@@ -1374,7 +1399,7 @@
       }
     } catch (e) {
       toast('修复失败：' + (e && e.message ? e.message : e), 'error');
-      setState('confirm');
+      setState('confirm');el.instrInput.value=instruction;
     } finally {
       S.busy = false;
       renderLayers();
@@ -1413,6 +1438,9 @@
           }
         }
       }
+      const receipt=document.getElementById('receipt');
+      receipt.hidden=false;receipt.dataset.failed=String(!v?.passed);
+      receipt.textContent=msg;
       toast(msg, level);
     } catch (e) {
       toast('导出失败：' + (e && e.message ? e.message : e), 'error');
@@ -1493,7 +1521,7 @@
   }
 
   async function handleDroppedFile(file) {
-    if (!file) return;
+    if (!file||S.busy||document.querySelector('dialog[open]')) return;
     if (file.type && !file.type.startsWith('image/')) { toast('请拖入图片文件', 'error'); return; }
     try {
       const dataUrl = await readFileAsDataURL(file);
@@ -1513,7 +1541,7 @@
     el.btnTest.addEventListener('click', onTestConnection);
     el.settingsModal.addEventListener('mousedown', (e) => { if (e.target === el.settingsModal) closeSettings(); });
     document.addEventListener('keydown', (e) => {
-      if (document.querySelector('#workbench[open]')) return;
+      if (document.querySelector('dialog[open]')) return;
       if (!el.settingsModal.hidden) {
         if (e.key === 'Escape') closeSettings();
         return;
@@ -1521,7 +1549,7 @@
       const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase();
       const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
       if (e.code === 'Space' || e.key === ' ') {
-        if (typing || e.target === el.btnPeek) return;
+        if (typing || tag==='button') return;
         if (S.image) {
           if (!S.spaceDown) {
             S.spaceDown = true;
@@ -1793,12 +1821,16 @@
       else { dead = true; api = DeadBridge; }
     }
     S.api = api;
+    if(forceMock)document.getElementById('blendMode').value='legacy';
     studio=window.setupStudio({S,el,toast,setState,commitUndo,applyImage,pushHistory,refreshEdits,redrawMask,onExport});
 
     let boot = null;
     try { boot = await api.bootstrap(); } catch (e) { boot = { ok: false, error: String(e) }; }
     if (boot && boot.ok) S.config = boot.config;
-    else S.config = {};
+    else {
+      S.config = {};
+      if(!dead)toast(boot?.error||'读取会话配置失败','error');
+    }
     applyConfigChips();
     if (dead) {
       el.modeChip.classList.remove('live');

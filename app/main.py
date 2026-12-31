@@ -132,6 +132,10 @@ def main() -> int:
         out = argv[idx + 1] if idx + 1 < len(argv) and not argv[idx + 1].startswith("-") else os.path.join(tempfile.gettempdir(), "localretouch_selftest.json")
         return run_selftest(out)
 
+    if os.getenv("LOCALRETOUCH_NO_GPU")=="1":
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+            os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","")+" --disable-gpu"
+        ).strip()
     import webview
 
     from app.core.bridge import Api
@@ -149,8 +153,9 @@ def main() -> int:
         js_api=api,
         width=1440,
         height=920,
-        min_size=(1120, 720),
-        background_color="#0A0B0D",
+        min_size=(820, 540),
+        maximized=True,
+        background_color="#F6F8FC",
     )
     try:
         webview.start(gui="edgechromium", debug=debug)

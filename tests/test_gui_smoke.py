@@ -50,6 +50,7 @@ def run(window):
         report["ok"] = (
             bridge == "real"
             and report["has_api"]
+            and bool(report["version"])
             and report["state"] == "empty"
             and report["steps_count"] == 4
             and report["boot_ok"]
@@ -76,7 +77,8 @@ def main() -> int:
         background_color="#0A0B0D",
     )
     webview.start(run, window, gui="edgechromium")
-    out = ROOT / "tests" / "shots" / "gui_smoke.json"
+    out = ROOT / "build" / "gui_smoke.json"
+    out.parent.mkdir(parents=True,exist_ok=True)
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=True, indent=2))
     return 0 if report.get("ok") else 1

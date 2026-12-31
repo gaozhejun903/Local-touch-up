@@ -196,6 +196,7 @@ def cli_path():
 
 def execute(args, prompt="", timeout=1800):
     try:
+        config.PROJECT.mkdir(parents=True, exist_ok=True)
         return subprocess.run(
             [cli_path(), *args], cwd=config.PROJECT, input=prompt.encode("utf8"),
             capture_output=True, timeout=timeout,
