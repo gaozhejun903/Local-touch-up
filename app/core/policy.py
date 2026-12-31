@@ -36,7 +36,7 @@ RULES: tuple[str, ...] = (
     "任何指标未通过时，继续处理或如实说明，禁止直接宣称完全无损。",
 )
 
-# 第 7、8、9 条等对图像编辑模型的硬性约束；附加到每一次 /images/edits 的 prompt 末尾。
+# 第 7、8、9 条等对图像编辑模型的硬性约束；附加到每一次局部重绘的 prompt 末尾。
 EDIT_PROMPT_CONSTRAINTS_EN = (
     "Constraints (must follow): only the masked region may be modified; the returned image is a "
     "local patch source only, never a finished whole image. Keep the framing, crop, resolution and "
@@ -48,7 +48,7 @@ EDIT_PROMPT_CONSTRAINTS_EN = (
     "lights, watermarks or any other unrelated content."
 )
 
-# 第 3、4、5、12 条对分析模型的约束；附加到 /chat/completions 的 system 提示末尾。
+# 第 3、4、5、12 条对分析模型的约束；附加到分析提示末尾。
 ANALYZE_PROMPT_CONSTRAINTS_ZH = (
     "约束：你只负责定位与描述，不负责重绘整张图。bbox 必须贴合用户指定目标的实际轮廓，"
     "不得擅自扩大修改范围；参考区域可以大于 bbox 用于理解环境、材质、透视与光照，"

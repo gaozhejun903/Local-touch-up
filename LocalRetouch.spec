@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 from pathlib import Path
 import json
@@ -9,6 +9,7 @@ vendor = root / 'vendor' / 'spektralab'
 files = json.loads((vendor / '.stamp.json').read_text(encoding='utf8'))['files']
 datas = [(str(root/'app'/'web'), 'app/web'), (str(root/'LICENSE'),'.'),(str(root/'NOTICE'),'.')]
 datas += [(str(vendor/name), str(Path('vendor/spektralab') / Path(name).parent)) for name in files]
+datas += collect_data_files('rfc3987_syntax')
 binaries = []
 hiddenimports = ['webview.platforms.edgechromium']
 tmp_ret = collect_all('webview')

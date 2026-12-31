@@ -289,7 +289,7 @@ window.setupStudio = function (tools) {
   };
   const photoControls =
     '<fieldset id="photoSetup"><select id="photoMode" class="field"><option value="local">纯本地</option><option value="manual">专业手动</option><option value="smart">智能分析</option></select>'+
-    '<div id="budgets" hidden><label>分析接口<select id="backend" class="field"><option value="responses">Responses</option><option value="chat">Chat</option></select></label><label>最多请求次数<input id="limit" type="number" min="0" max="3" value="3"></label>'+
+    '<div id="budgets" hidden><label>最多请求次数<input id="limit" type="number" min="0" max="3" value="3"></label>'+
     '<label>每次图片上限<input id="maxImages" type="number" min="0" max="30" value="20"></label>'+
     '<label>费用硬上限<input id="feeCap" type="number" placeholder="留空不限，填写后仅本地"></label></div>'+
     '<label>偏好<select id="intent" class="field"><option>自然保真</option><option>均衡增强</option></select></label>'+
@@ -377,7 +377,7 @@ window.setupStudio = function (tools) {
       const params={},locked_keys=[];
       for(const k in controls){params[k]=+$(k).value;if($('fix_'+k).checked)locked_keys.push(k);}
       const options={mode:$('photoMode').value,params,locked_keys,protect:area,points,semantic:$('semantic').checked,
-        backend:$('backend').value,limit:smart?+$('limit').value:0,max_images:+$('maxImages').value,preference:$('intent').value,
+        limit:smart?+$('limit').value:0,max_images:+$('maxImages').value,preference:$('intent').value,
         fee_cap:$('feeCap').value===''?null:+$('feeCap').value};
       say('正在测量原片…');
       const r=await call('photo_start',active.id,options);

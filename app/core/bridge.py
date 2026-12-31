@@ -23,12 +23,12 @@ from PIL import Image
 from . import config as config_mod
 from . import imaging
 from . import policy
-from .providers import ProviderError, RelayProvider, get_provider
+from .providers import ProviderError, get_provider
 
 VERSION = "0.1.0"
 
 _NOTE_BY_MODE = {
-    "masked_edit": "已调用中转站图像编辑接口",
+    "masked_edit": "已通过 Codex CLI 生成局部补丁",
     "prompt_only_fallback": "该接口不支持蒙版，已退化为纯提示词编辑",
     "local_patch": "已写入本地补丁，未上传照片",
     "demo_local": "本地修补（未调用模型）",
@@ -201,17 +201,7 @@ class Api(Workspace, Photo, film.FilmAPI):
         """应用启动信息：版本与安全配置视图。"""
         try:
             cfg = self._load_config()
-            return {"ok": True, "version": VERSION, "config": config_mod.safe_config(cfg)}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": _clean_error(exc)}
-
-    def save_config(self, patch: dict) -> dict:
-        """保存配置补丁，返回安全配置视图。"""
-        try:
-            if not isinstance(patch, dict):
-                return {"ok": False, "error": "配置参数格式不正确"}
-            safe = config_mod.save_config(patch, self.config_dir)
-            return {"ok": True, "config": safe}
+            return {"ok": True, "version": VERSION, "config": cfg}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
 
@@ -221,7 +211,7 @@ class Api(Workspace, Photo, film.FilmAPI):
         return factory(cfg)
 
     def test_connection(self) -> dict:
-        """测试中转站连接。"""
+        """检查 Codex 登录状态。"""
         try:
             cfg = self._load_config()
             provider = self._provider(cfg)
@@ -231,22 +221,6 @@ class Api(Workspace, Photo, film.FilmAPI):
             return {"ok": False, "detail": str(exc)}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "detail": _clean_error(exc)}
-
-    def list_models(self, base_url: Optional[str] = None, api_key: Optional[str] = None) -> dict:
-        """用设置表单里的地址与 Key（留空则用已保存配置）向中转站拉取可用模型列表。"""
-        try:
-            cfg = self._load_config()
-            url = str(base_url).strip().rstrip("/") if isinstance(base_url, str) and base_url.strip() else str(cfg.get("base_url") or "")
-            key = str(api_key).strip() if isinstance(api_key, str) and api_key.strip() else str(cfg.get("api_key") or "")
-            if not url:
-                return {"ok": False, "error": "请先填写中转站地址"}
-            if not key:
-                return {"ok": False, "error": "请先填写 API Key"}
-            provider = RelayProvider(base_url=url, api_key=key, chat_model="", image_model="")
-            models = provider.list_models()
-            return {"ok": True, "models": models}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": _clean_error(exc)}
 
     def app_info(self) -> dict:
         """应用与配置目录信息。"""
@@ -451,6 +425,8 @@ class Api(Workspace, Photo, film.FilmAPI):
                 raise
             tile_info.append(dict(window=[wx0,wy0,wx1,wy1], sent_source=list(tile_pil.size),
                                   returned=list(gen_tile.size),mode=tile_mode))
+            if getattr(provider, "thread_id", None):
+                tile_info[-1].update(thread_id=provider.thread_id, model=cfg["model"], effort=cfg["effort"])
             results[tile["index"]] = gen_tile
             modes.append(tile_mode)
 

@@ -31,8 +31,8 @@
     </ol>
 
     <div class="top-actions">
-      <span class="mode-chip" id="modeChip" title="中转站配置状态"><i></i><span id="modeText">未配置</span></span>
-      <button class="icon-btn" id="btnSettings" type="button" aria-label="打开接口设置">
+      <span class="mode-chip" id="modeChip" title="Codex CLI"><i></i><span id="modeText">Codex CLI</span></span>
+      <button class="icon-btn" id="btnSettings" type="button" aria-label="打开Codex CLI 状态">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3.2"/>
           <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 0 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 0 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01A1.7 1.7 0 0 0 10 3.03V3a2 2 0 0 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 0 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"/>
@@ -134,7 +134,7 @@
           <li><span>3</span><div><b>蒙版</b><i>确认 AI 标出的区域，用左侧工具修整后开始修复</i></div></li>
           <li><span>4</span><div><b>成片</b><i>拖动分隔线看前后对比，导出为新文件</i></div></li>
         </ol>
-        <p class="hint">首次使用请先在右上角设置里填写中转站地址、API Key 与模型。</p>
+        <p class="hint">AI 修图使用 Codex CLI，参考图会发送至 ChatGPT。</p>
       </div>
 
       <div class="insp-section" data-for="describe">
@@ -270,39 +270,18 @@
   <div class="modal-mask" id="settingsModal" hidden>
     <div class="modal glass" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
       <div class="modal-head">
-        <h2 id="settingsTitle">接口设置</h2>
+        <h2 id="settingsTitle">Codex CLI 状态</h2>
         <button class="icon-btn" id="btnCloseSettings" type="button" aria-label="关闭设置">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
-      <p class="muted">通过你自己的中转站调用 ChatGPT 模型。解析问题与局部重绘都需要用到下方的地址和 Key。</p>
-      <label class="field-label" for="cfgBase">中转站地址</label>
-      <input class="field" id="cfgBase" type="text" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off">
-      <label class="field-label" for="cfgKey">API Key</label>
-      <input class="field" id="cfgKey" type="password" placeholder="填入你的 Key" autocomplete="off" spellcheck="false">
-      <p class="hint" id="keyHint" hidden></p>
-      <div class="field-grid">
-        <div>
-          <label class="field-label" for="cfgChat">视觉模型</label>
-          <input class="field" id="cfgChat" type="text" spellcheck="false" autocomplete="off" list="chatModelList" placeholder="gpt-4o">
-        </div>
-        <div>
-          <label class="field-label" for="cfgImage">图像模型</label>
-          <input class="field" id="cfgImage" type="text" spellcheck="false" autocomplete="off" list="imageModelList" placeholder="gpt-image-1">
-        </div>
-      </div>
-      <datalist id="chatModelList"></datalist>
-      <datalist id="imageModelList"></datalist>
-      <div class="model-fetch-row">
-        <button class="btn ghost" id="btnFetchModels" type="button">自动获取模型</button>
-        <span class="test-result" id="fetchResult">从当前中转站拉取可用模型列表</span>
-      </div>
+      <p class="muted" id="cliInfo"></p>
+      <p class="hint">分析和重绘会通过本机 Codex CLI 向 ChatGPT 发送参考图和指令，并保存会话记录。局部补丁可离线使用。</p>
       <div class="test-row">
-        <button class="btn ghost" id="btnTest" type="button">测试连接</button>
+        <button class="btn ghost" id="btnTest" type="button">检查登录</button>
         <span class="test-result" id="testResult"></span>
       </div>
       <div class="modal-actions">
-        <button class="btn primary" id="btnSaveCfg" type="button">保存</button>
         <button class="btn quiet" id="btnCancelCfg" type="button">关闭</button>
       </div>
     </div>

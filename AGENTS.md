@@ -4,7 +4,7 @@
 
 在本项目内，**每次调用 AI 都必须使用并遵守** [`docs/ai_local_regeneration_protection.md`](docs/ai_local_regeneration_protection.md) 中的 20 条《AI 局部再生成及原图保护要求》。它同时约束：
 
-- 应用运行时的每一次中转站调用（`/chat/completions` 分析、`/images/edits` 重绘）与合成、导出流程；
+- 应用运行时的每一次Codex CLI 调用（分析、重绘）与合成、导出流程；
 - 任何 AI 助手在本项目内做的修图、合成、导出、验收与代码改动。
 
 代码中的单一事实来源是 `app/core/policy.py`（规则原文、约束句、版本号）。改代码时不得弱化这 20 条，也不得删除提示词里的约束注入。

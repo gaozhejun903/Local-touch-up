@@ -7,7 +7,6 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image
@@ -76,8 +75,8 @@ class Job:
         self.mutex = threading.Lock()
         self.used = 0
         self.limit = min(3, max(0, int(options.get("limit", 0))))
-        self.server = cfg["base_url"]
-        self.model = cfg["chat_model"]
+        self.server = cfg["project"]
+        self.model = cfg["model"]
         self.progress = "正在取样"
         self.samples = sampling.choose(image, locked, options.get("points", []))
         self.preview = sampling.material(image, locked, self.samples)
@@ -89,7 +88,6 @@ class Job:
         self.cache, self.outputs, self.choices = {}, {}, {}
         self.reason = "本地参数"
         self.mode = options.get("mode", "local")
-        self.backend = options.get("backend", "responses")
         self.best = "O"
         self.scores = {}
         self.advice = []
@@ -109,7 +107,7 @@ class Job:
         cfg = api._load_config()
         if not approved or self.limit <= self.used or self.opts.get("mode") != "smart":
             return None
-        if (cfg["base_url"], cfg["chat_model"]) != (self.server, self.model):
+        if (cfg["project"], cfg["model"]) != (self.server, self.model):
             raise ValueError("服务或模型已变化，请重新取样并确认")
         if self.opts.get("fee_cap") is not None:
             self.reason = "无法核算硬性费用上限，已保留本地模式"
@@ -149,7 +147,7 @@ class Job:
             self.progress = "在线复核" if review else "在线分析"
             try:
                 reply = api._provider(cfg).photo_advice(
-                    self.progress, imgs, facts, contract, self.backend
+                    self.progress, imgs, facts, contract
                 )
                 self.check()
                 validate(reply, contract)
@@ -339,7 +337,7 @@ class Photo:
             samples=j.samples,
             sigma=j.sigma,
             preview=j.preview,
-            server=urlsplit(j.server).hostname,
+            server="ChatGPT · Codex CLI",
             model=j.model,
             limit=j.limit,
         )
@@ -439,7 +437,7 @@ class Photo:
                     lock = np.zeros(src.size[::-1], bool)
                     opts = dict(mode="manual", params=j.choices[key], limit=0)
                     sub = Job(
-                        iid, src, lock, opts, {**self._load_config(), "api_key": ""}
+                        iid, src, lock, opts, self._load_config()
                     )
                     result, stats = denoise.render(
                         src, sub.sigma, sub.manual, lock, j.check, lambda i, n: None

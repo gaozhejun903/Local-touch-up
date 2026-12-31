@@ -1,7 +1,6 @@
 """后端核心单元测试：config / imaging / providers / bridge。
 
 隔离说明：所有用例通过环境变量 LOCALRETOUCH_HOME 指向临时目录，不触碰真实配置目录。
-RelayProvider 的联网逻辑通过注入 FakeSession 单测，不发起任何真实网络请求。
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from app.core import imaging
 from app.core import policy
 from app.core import providers as providers_mod
 from app.core.bridge import Api
-from app.core.providers import DemoProvider, ProviderError, RelayProvider, get_provider
+from app.core.providers import DemoProvider, ProviderError, CodexProvider, get_provider
 
 
 # ---------------------------------------------------------------------------
@@ -50,56 +49,6 @@ def to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
     buf = io.BytesIO()
     img.save(buf, format=fmt)
     return f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-class FakeResponse:
-    """模拟 requests.Response 的最小对象。"""
-
-    def __init__(self, status_code: int = 200, json_data=None, text: str = "", content: bytes = b""):
-        self.status_code = status_code
-        self._json = json_data
-        self.text = text if text else (json.dumps(json_data, ensure_ascii=False) if json_data is not None else "")
-        self.content = content
-
-    def json(self):
-        if self._json is None:
-            raise ValueError("no json")
-        return self._json
-
-
-class FakeSession:
-    """按顺序返回预设响应的假 session，并记录每次调用。"""
-
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls: list[tuple[str, str, dict]] = []
-        self.trust_env = False
-
-    def _next(self, method: str, url: str, kw: dict):
-        self.calls.append((method, url, kw))
-        if not self.responses:
-            raise AssertionError("FakeSession 没有更多预设响应")
-        return self.responses.pop(0)
-
-    def post(self, url, **kw):
-        return self._next("POST", url, kw)
-
-    def get(self, url, **kw):
-        return self._next("GET", url, kw)
-
-
-def chat_json_response(content: str) -> FakeResponse:
-    return FakeResponse(200, {"choices": [{"message": {"content": content}}]})
-
-
-def make_edit_png_bytes(size: int = 64) -> bytes:
-    arr = np.zeros((size, size, 3), dtype=np.uint8)
-    arr[..., 0] = 180
-    arr[..., 1] = 90
-    arr[..., 2] = 60
-    buf = io.BytesIO()
-    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
-    return buf.getvalue()
 
 
 def make_gradient_png_bytes(side: int, seed: int = 0) -> bytes:
@@ -132,111 +81,58 @@ class TempHomeCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# config
-# ---------------------------------------------------------------------------
 
-class ConfigTests(TempHomeCase):
-
-    def test_config_dir_uses_env(self):
-        self.assertEqual(str(config_mod.get_config_dir()), self.tmp)
-
-    def test_roundtrip_and_safe_view(self):
-        safe = config_mod.save_config({
-            "base_url": "https://relay.example.com/v1/",
-            "api_key": "sk-secret-123",
-            "chat_model": "gpt-4o-mini",
-            "image_model": "gpt-image-1",
-            "mode": "live",
-        })
-        self.assertIn("has_key", safe)
-        self.assertTrue(safe["has_key"])
-        self.assertEqual(safe["base_url"], "https://relay.example.com/v1")
-        self.assertNotIn("api_key", safe)
-        self.assertEqual(set(safe.keys()), {"base_url", "chat_model", "image_model", "has_key", "key_source", "env_key"})
-        self.assertEqual(safe["key_source"], "config")
-
-        full = config_mod.load_config()
-        self.assertEqual(full["api_key"], "sk-secret-123")
-        self.assertEqual(full["chat_model"], "gpt-4o-mini")
-
-        # 落盘文件可读且为 UTF-8 JSON
-        path = config_mod.config_path()
-        self.assertTrue(os.path.isfile(path))
-        with open(path, "r", encoding="utf-8") as fh:
-            disk = json.load(fh)
-        self.assertEqual(disk["api_key"], "sk-secret-123")
-
-    def test_empty_key_keeps_existing(self):
-        config_mod.save_config({"api_key": "sk-keep-me"})
-        config_mod.save_config({"api_key": ""})
-        self.assertEqual(config_mod.load_config()["api_key"], "sk-keep-me")
-        config_mod.save_config({"api_key": None, "chat_model": "gpt-4o"})
-        self.assertEqual(config_mod.load_config()["api_key"], "sk-keep-me")
-
-    def test_defaults_and_corrupt_file(self):
+class CodexTests(TempHomeCase):
+    def test_fixed_model_and_project(self):
         cfg = config_mod.load_config()
-        self.assertEqual(cfg["base_url"], "https://api.openai.com/v1")
-        self.assertNotIn("mode", cfg)
-        self.assertEqual(cfg["api_key"], "")
-        with open(config_mod.config_path(), "w", encoding="utf-8") as fh:
-            fh.write("{坏掉的 json")
-        cfg2 = config_mod.load_config()
-        self.assertEqual(cfg2["chat_model"], "gpt-4o")
+        self.assertEqual(cfg["model"], "gpt-6.2-sol")
+        self.assertEqual(cfg["effort"], "high")
+        self.assertTrue(cfg["project"].endswith("photo-data"))
+        self.assertIsInstance(get_provider(cfg), CodexProvider)
 
-    def test_safe_config_never_contains_key(self):
-        cfg = {"base_url": "https://x/v1", "api_key": "sk-abc", "chat_model": "m",
-               "image_model": "i", "mode": "live"}
-        safe = config_mod.safe_config(cfg)
-        self.assertNotIn("api_key", safe)
-        self.assertNotIn("sk-abc", json.dumps(safe, ensure_ascii=False))
+    @mock.patch.object(providers_mod, "execute")
+    def test_codex_analysis(self, run):
+        def reply(args, prompt):
+            self.assertIn(policy.ANALYZE_PROMPT_CONSTRAINTS_ZH, prompt)
+            for flag, value in (("-C", str(config_mod.PROJECT)), ("-m", "gpt-6.2-sol"), ("--effort", "high")):
+                self.assertEqual(args[args.index(flag)+1], value)
+            self.assertIn("--ignore-user-config", args)
+            self.assertNotIn("--ephemeral", args)
+            self.assertTrue(os.path.isfile(args[args.index("-i")+1]))
+            msg = dict(type="item.completed", item=dict(type="agent_message", text='{"bbox":[0,0,1,1]}'))
+            return mock.Mock(returncode=0, stdout=(json.dumps(msg)+'\n{"type":"turn.completed"}').encode())
+        run.side_effect = reply
+        self.assertEqual(CodexProvider().analyze(make_synthetic_image(), "检查")["bbox"], [0,0,1,1])
 
-    def test_env_key_overrides_file_and_never_persisted(self):
-        config_mod.save_config({"api_key": "sk-from-file", "chat_model": "gpt-4o"})
-        with mock.patch.dict(os.environ, {"LOCALRETOUCH_API_KEY": "sk-from-env"}, clear=False):
-            cfg = config_mod.load_config()
-            self.assertEqual(cfg["api_key"], "sk-from-env")
-            safe = config_mod.safe_config(cfg)
-            self.assertTrue(safe["has_key"])
-            self.assertEqual(safe["key_source"], "env")
-            self.assertEqual(safe["env_key"], "LOCALRETOUCH_API_KEY")
-            self.assertNotIn("sk-from-env", json.dumps(safe, ensure_ascii=False))
+    @mock.patch.object(providers_mod, "execute")
+    def test_edit_reads_only_current_session(self, run):
+        thread = "12345678-1234-1234-1234-123456789abc"
+        def reply(args, prompt):
+            self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, prompt)
+            paths = [args[i+1] for i, arg in enumerate(args) if arg == "-i"]
+            self.assertEqual(len(paths), 2)
+            with Image.open(paths[1]) as mask:
+                np.testing.assert_array_equal(np.array(mask), np.eye(16)*255)
+            return mock.Mock(returncode=0, stdout=(json.dumps(dict(type="thread.started", thread_id=thread))+'\n{"type":"turn.completed"}').encode())
+        run.side_effect = reply
+        provider = CodexProvider()
+        inputs = (Image.new("RGB", (16, 16)), np.eye(16), "fix")
+        with mock.patch.dict(os.environ, CODEX_HOME=self.tmp):
+            folder = os.path.join(self.tmp, "generated_images", thread)
+            os.makedirs(folder)
+            with self.assertRaises(ProviderError):
+                provider.edit(*inputs)
+            inputs[0].save(os.path.join(folder,"patch.png"))
+            self.assertEqual(provider.edit(*inputs)[1], "masked_edit")
 
-            # 环境变量提供 Key 时：忽略补丁里的 api_key，也不把环境变量 Key 写入磁盘
-            saved = config_mod.save_config({"api_key": "sk-other", "image_model": "gpt-image-1-mini"})
-            self.assertEqual(saved["key_source"], "env")
-            self.assertEqual(saved["image_model"], "gpt-image-1-mini")
-            with open(config_mod.config_path(), "r", encoding="utf-8") as fh:
-                disk = json.load(fh)
-            self.assertEqual(disk["api_key"], "sk-from-file")
-            self.assertNotIn("sk-from-env", json.dumps(disk, ensure_ascii=False))
-
-    def test_env_key_fallback_and_other_env_overrides(self):
-        with mock.patch.dict(os.environ, {
-            "OPENAI_API_KEY": "sk-openai-env",
-            "LOCALRETOUCH_BASE_URL": "https://relay.example.com/v1/",
-            "LOCALRETOUCH_CHAT_MODEL": "gpt-4.1",
-            "LOCALRETOUCH_IMAGE_MODEL": "gpt-image-1",
-        }, clear=False):
-            os.environ.pop("LOCALRETOUCH_API_KEY", None)
-            cfg = config_mod.load_config()
-        self.assertEqual(cfg["api_key"], "sk-openai-env")
-        self.assertEqual(cfg["base_url"], "https://relay.example.com/v1")
-        self.assertEqual(cfg["chat_model"], "gpt-4.1")
-        self.assertEqual(cfg["image_model"], "gpt-image-1")
-        self.assertEqual(cfg["_env_key"], "OPENAI_API_KEY")
-
-    def test_no_key_anywhere(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LOCALRETOUCH_API_KEY", None)
-            os.environ.pop("OPENAI_API_KEY", None)
-            safe = config_mod.safe_config(config_mod.load_config())
-        self.assertFalse(safe["has_key"])
-        self.assertEqual(safe["key_source"], "none")
-        self.assertEqual(safe["env_key"], "")
-
-# ---------------------------------------------------------------------------
-# imaging
-# ---------------------------------------------------------------------------
+    def test_extract_json_tolerates_fences_and_noise(self):
+        self.assertEqual(providers_mod._extract_json('{"a": 1}'), {"a": 1})
+        self.assertEqual(providers_mod._extract_json('```json\n{"a": 2}\n```'), {"a": 2})
+        self.assertEqual(providers_mod._extract_json('好的，结果如下：\n```JSON\n{"a": 3}\n```\n完毕'), {"a": 3})
+        self.assertEqual(providers_mod._extract_json('前缀 {"a": 4} 后缀'), {"a": 4})
+        self.assertIsNone(providers_mod._extract_json("完全不是 JSON"))
+        self.assertIsNone(providers_mod._extract_json(""))
+        self.assertIsNone(providers_mod._extract_json(None))
 
 class ImagingTests(unittest.TestCase):
 
@@ -461,259 +357,12 @@ class DemoProviderTests(unittest.TestCase):
         self.assertEqual(out.size, (96, 96))
         self.assertEqual(out.mode, "RGB")
 
-    def test_get_provider_requires_key(self):
-        with self.assertRaises(ProviderError) as ctx:
-            get_provider({"api_key": "", "base_url": "https://a/v1"})
-        self.assertIn("未配置中转站", str(ctx.exception))
-        with self.assertRaises(ProviderError):
-            get_provider({"api_key": "sk-x", "base_url": ""})
-        relay = get_provider({"api_key": "sk-x", "base_url": "https://a/v1/",
-                              "chat_model": "c", "image_model": "i"})
-        self.assertIsInstance(relay, RelayProvider)
-        self.assertEqual(relay.base_url, "https://a/v1")
-        self.assertFalse(relay.session.trust_env)
-
-
-# ---------------------------------------------------------------------------
-# providers: Relay（注入 FakeSession，不联网）
-# ---------------------------------------------------------------------------
-
-class RelayProviderTests(unittest.TestCase):
-
-    def setUp(self) -> None:
-        providers_mod._reset_edit_size_cache()
-
-    def _provider(self) -> RelayProvider:
-        return RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
-
-    def test_extract_json_tolerates_fences_and_noise(self):
-        self.assertEqual(providers_mod._extract_json('{"a": 1}'), {"a": 1})
-        self.assertEqual(providers_mod._extract_json('```json\n{"a": 2}\n```'), {"a": 2})
-        self.assertEqual(providers_mod._extract_json('好的，结果如下：\n```JSON\n{"a": 3}\n```\n完毕'), {"a": 3})
-        self.assertEqual(providers_mod._extract_json('前缀 {"a": 4} 后缀'), {"a": 4})
-        self.assertIsNone(providers_mod._extract_json("完全不是 JSON"))
-        self.assertIsNone(providers_mod._extract_json(""))
-        self.assertIsNone(providers_mod._extract_json(None))
-
-    def test_analyze_parses_fenced_json_and_clamps_bbox(self):
-        provider = self._provider()
-        analysis_obj = {
-            "issue_type": "色块溢出",
-            "region_text": "右下角",
-            "bbox": [1.4, -0.2, 0.6, 0.9],
-            "interpretation": "右下角颜色溢出",
-            "repair_instruction": "Repair the masked region only.",
-        }
-        content = "```json\n" + json.dumps(analysis_obj, ensure_ascii=False) + "\n```"
-        provider.session = FakeSession([chat_json_response(content)])
-        img = make_synthetic_image()
-        analysis = provider.analyze(img, "右下角颜色溢出", hint_box=[0.0, 0.0, 0.5, 0.5])
-        self.assertEqual(set(analysis.keys()), {"issue_type", "region_text", "bbox", "interpretation", "repair_instruction"})
-        # clamp 到 0..1 且自动交换 x 顺序
-        self.assertEqual(analysis["bbox"], [0.6, 0.0, 1.0, 0.9])
-        self.assertEqual(analysis["issue_type"], "色块溢出")
-        # 请求体检查
-        method, url, kw = provider.session.calls[0]
-        self.assertEqual(method, "POST")
-        self.assertEqual(url, "https://relay.example.com/v1/chat/completions")
-        self.assertEqual(kw["json"]["model"], "gpt-4o")
-        self.assertEqual(kw["json"]["response_format"], {"type": "json_object"})
-        system_msg = kw["json"]["messages"][0]
-        self.assertEqual(system_msg["role"], "system")
-        user_content = kw["json"]["messages"][1]["content"]
-        self.assertTrue(any(part.get("type") == "image_url" for part in user_content))
-        self.assertIn("sk-test-key", kw["headers"]["Authorization"])
-        # 有 hint_box 时提示模型以该框为主
-        user_text = user_content[0]["text"]
-        self.assertIn("0.5000", user_text)
-
-    def test_analyze_retries_without_response_format_on_400(self):
-        provider = self._provider()
-        good = json.dumps({
-            "issue_type": "色块溢出", "region_text": "中间", "bbox": [0.3, 0.3, 0.6, 0.6],
-            "interpretation": "中间偏色", "repair_instruction": "Fix masked area only.",
-        }, ensure_ascii=False)
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "response_format is not supported"}}),
-            chat_json_response(good),
-        ])
-        analysis = provider.analyze(make_synthetic_image(), "中间有问题")
-        self.assertEqual(analysis["bbox"], [0.3, 0.3, 0.6, 0.6])
-        self.assertEqual(len(provider.session.calls), 2)
-        self.assertIn("response_format", provider.session.calls[0][2]["json"])
-        self.assertNotIn("response_format", provider.session.calls[1][2]["json"])
-
-    def test_analyze_retries_once_on_bad_json_then_fails(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            chat_json_response("我不知道"),
-            chat_json_response("还是不知道"),
-        ])
-        with self.assertRaises(ProviderError) as ctx:
-            provider.analyze(make_synthetic_image(), "描述")
-        self.assertIn("JSON", str(ctx.exception))
-        self.assertEqual(len(provider.session.calls), 2)
-
-    def test_analyze_retry_succeeds_after_bad_json(self):
-        provider = self._provider()
-        good = json.dumps({
-            "issue_type": "色块溢出", "region_text": "左上", "bbox": [0.1, 0.1, 0.4, 0.4],
-            "interpretation": "左上偏色", "repair_instruction": "Fix only the masked region.",
-        }, ensure_ascii=False)
-        provider.session = FakeSession([chat_json_response("not json at all"), chat_json_response(good)])
-        analysis = provider.analyze(make_synthetic_image(), "左上有问题")
-        self.assertEqual(analysis["issue_type"], "色块溢出")
-        self.assertEqual(len(provider.session.calls), 2)
-
-    def test_analyze_invalid_bbox_retries_then_raises(self):
-        provider = self._provider()
-        bad = json.dumps({"issue_type": "x", "region_text": "y", "bbox": "oops",
-                          "interpretation": "z", "repair_instruction": "w"})
-        provider.session = FakeSession([chat_json_response(bad), chat_json_response(bad)])
-        with self.assertRaises(ProviderError):
-            provider.analyze(make_synthetic_image(), "描述")
-        self.assertEqual(len(provider.session.calls), 2)
-
-    def test_analyze_http_error_is_chinese_and_hides_key(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(401, {"error": {"message": "Incorrect API key provided: sk-test-key"}}),
-        ])
-        with self.assertRaises(ProviderError) as ctx:
-            provider.analyze(make_synthetic_image(), "描述")
-        msg = str(ctx.exception)
-        self.assertIn("401", msg)
-        self.assertNotIn("sk-test-key", msg)
-        self.assertIn("API Key", msg)
-
-    def test_edit_success_with_b64(self):
-        provider = self._provider()
-        png = make_edit_png_bytes(64)
-        provider.session = FakeSession([
-            FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]}),
-        ])
-        crop = make_synthetic_image(80, 80)
-        mask = np.zeros((80, 80), dtype=bool)
-        mask[20:60, 20:60] = True
-        out, mode_used = provider.edit(crop, mask, "Repair the masked region only.", "desc")
-        self.assertEqual(mode_used, "masked_edit")
-        # 返回图尺寸就是模型实际返回的尺寸（64x64），不做额外缩放
-        self.assertEqual(out.size, (64, 64))
-        self.assertEqual(out.mode, "RGB")
-        method, url, kw = provider.session.calls[0]
-        self.assertEqual(url, "https://relay.example.com/v1/images/edits")
-        self.assertIn("mask", kw["files"])
-        self.assertIn("image", kw["files"])
-        # 80px 裁剪期望请求边长 = clamp(align(80,64)=64, 512, 2048) = 512，不再写死 1024
-        req_side = providers_mod._edit_request_side(80)
-        self.assertEqual(req_side, 512)
-        self.assertEqual(kw["data"]["size"], f"{req_side}x{req_side}")
-        self.assertNotEqual(kw["data"]["size"], "1024x1024")
-        self.assertEqual(kw["data"]["n"], "1")
-        self.assertEqual(kw["data"]["model"], "gpt-image-1")
-        self.assertIn("masked region", kw["data"]["prompt"])
-        # 上传图、蒙版与 size 三者尺寸一致
-        img_im = Image.open(io.BytesIO(kw["files"]["image"][1]))
-        mask_im = Image.open(io.BytesIO(kw["files"]["mask"][1]))
-        self.assertEqual(img_im.size, (req_side, req_side))
-        self.assertEqual(mask_im.size, (req_side, req_side))
-        self.assertEqual(mask_im.mode, "RGBA")
-
-    def test_edit_downloads_url(self):
-        provider = self._provider()
-        png = make_edit_png_bytes(48)
-        provider.session = FakeSession([
-            FakeResponse(200, {"data": [{"url": "https://cdn.example.com/out.png"}]}),
-            FakeResponse(200, content=png, text=""),
-        ])
-        crop = make_synthetic_image(80, 80)
-        mask = np.zeros((80, 80), dtype=bool)
-        mask[20:60, 20:60] = True
-        out, mode_used = provider.edit(crop, mask, "instr", "desc")
-        self.assertEqual(mode_used, "masked_edit")
-        self.assertEqual(out.size, (48, 48))
-        self.assertEqual(provider.session.calls[1][0], "GET")
-        self.assertEqual(provider.session.calls[1][1], "https://cdn.example.com/out.png")
-
-    def test_edit_mask_unsupported_falls_back_to_prompt_only(self):
-        provider = self._provider()
-        png = make_edit_png_bytes(32)
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "mask is not supported by this model"}}),
-            FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]}),
-        ])
-        crop = make_synthetic_image(80, 80)
-        mask = np.zeros((80, 80), dtype=bool)
-        mask[20:60, 20:60] = True
-        out, mode_used = provider.edit(crop, mask, "instr", "desc")
-        self.assertEqual(mode_used, "prompt_only_fallback")
-        self.assertEqual(out.size, (32, 32))
-        self.assertEqual(len(provider.session.calls), 2)
-        second_files = provider.session.calls[1][2]["files"]
-        self.assertNotIn("mask", second_files)
-        self.assertIn("image", second_files)
-
-    def test_edit_non_mask_400_does_not_fallback(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "prompt rejected by safety system"}}),
-        ])
-        with self.assertRaises(ProviderError) as ctx:
-            provider.edit(make_synthetic_image(80, 80), np.ones((80, 80), dtype=bool), "instr", "desc")
-        # 既非蒙版也非尺寸：不降级、不重试
-        self.assertEqual(len(provider.session.calls), 1)
-        self.assertIn("400", str(ctx.exception))
-
-    def test_edit_missing_key_raises(self):
-        provider = RelayProvider("https://relay.example.com/v1", "", "gpt-4o", "gpt-image-1")
-        with self.assertRaises(ProviderError) as ctx:
-            provider.edit(make_synthetic_image(80, 80), np.ones((80, 80), dtype=bool), "i", "d")
-        self.assertIn("API Key", str(ctx.exception))
-
-    def test_test_connection(self):
-        provider = self._provider()
-        provider.session = FakeSession([FakeResponse(200, {"data": [{"id": "gpt-4o"}]})])
-        result = provider.test()
-        self.assertEqual(result, {"ok": True, "detail": "连接成功"})
-        self.assertEqual(provider.session.calls[0][0], "GET")
-        self.assertEqual(provider.session.calls[0][1], "https://relay.example.com/v1/models")
-
-        provider.session = FakeSession([FakeResponse(401, {"error": {"message": "bad key sk-test-key"}})])
-        failed = provider.test()
-        self.assertFalse(failed["ok"])
-        self.assertNotIn("sk-test-key", failed["detail"])
-
-    def test_list_models(self):
-        provider = self._provider()
-        provider.session = FakeSession([FakeResponse(200, {"data": [{"id": "gpt-4o"}, {"id": "gpt-image-1"}, {"id": "gpt-4o"}]})])
-        models = provider.list_models()
-        self.assertEqual(models, ["gpt-4o", "gpt-image-1"])
-        self.assertEqual(provider.session.calls[0][1], "https://relay.example.com/v1/models")
-
-        provider.session = FakeSession([FakeResponse(200, {"models": ["a", {"name": "b"}]})])
-        self.assertEqual(provider.list_models(), ["a", "b"])
-
-        provider.session = FakeSession([FakeResponse(200, {"data": []})])
-        with self.assertRaises(ProviderError) as ctx:
-            provider.list_models()
-        self.assertIn("为空", str(ctx.exception))
-
-        provider.session = FakeSession([FakeResponse(401, {"error": {"message": "bad key sk-test-key"}})])
-        with self.assertRaises(ProviderError) as ctx2:
-            provider.list_models()
-        self.assertNotIn("sk-test-key", str(ctx2.exception))
-
-
-# ---------------------------------------------------------------------------
-# bridge: Api
-# ---------------------------------------------------------------------------
-
 class BridgeTests(TempHomeCase):
 
     def setUp(self) -> None:
         super().setUp()
         self.api = Api()
-        # 测试不联网：注入离线桩提供方（产品流程走真实中转站接口）
+        # 测试不联网：注入离线桩提供方（产品流程走Codex CLI）
         self.api.provider_factory = lambda cfg: DemoProvider()
         self.orig = make_synthetic_image()
         self.orig_id = self.api._store_image(self.orig, "sample.png", {"parent_id": None, "label": "原图"})
@@ -724,47 +373,11 @@ class BridgeTests(TempHomeCase):
         self.assertTrue(info["ok"])
         self.assertEqual(info["version"], "0.1.0")
         self.assertNotIn("api_key", info["config"])
-        self.assertEqual(set(info["config"].keys()), {"base_url", "chat_model", "image_model", "has_key", "key_source", "env_key"})
+        self.assertEqual(info["config"], config_mod.load_config())
         app_info = self.api.app_info()
         self.assertTrue(app_info["ok"])
         self.assertEqual(app_info["version"], "0.1.0")
         self.assertEqual(app_info["config_dir"], self.tmp)
-
-    def test_save_config_bridge(self):
-        res = self.api.save_config({"api_key": "sk-bridge", "base_url": "https://relay.test/v1/"})
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["config"]["has_key"])
-        self.assertNotIn("api_key", res["config"])
-        self.assertEqual(res["config"]["base_url"], "https://relay.test/v1")
-        # 空 key 保持原值
-        res2 = self.api.save_config({"api_key": ""})
-        self.assertTrue(res2["ok"])
-        self.assertEqual(config_mod.load_config()["api_key"], "sk-bridge")
-        self.assertNotIn("mode", res2["config"])
-        bad = self.api.save_config("not-a-dict")
-        self.assertFalse(bad["ok"])
-        self.assertIn("error", bad)
-
-    def test_test_connection_without_key(self):
-        self.api.provider_factory = None  # 未注入桩，按真实配置（无 key）走
-        result = self.api.test_connection()
-        self.assertFalse(result["ok"])
-        self.assertIn("未配置中转站", result["detail"])
-
-    def test_list_models_bridge(self):
-        # 未填 Key 时给出明确提示
-        none = self.api.list_models("", "")
-        self.assertFalse(none["ok"])
-        self.assertIn("API Key", none["error"])
-        # 表单里带地址与 Key：用请求级桩替换 RelayProvider，不联网
-        with mock.patch("app.core.bridge.RelayProvider") as relay_cls:
-            relay_cls.return_value.list_models.return_value = ["gpt-4o", "gpt-image-1"]
-            res = self.api.list_models("https://relay.test/v1/", "sk-form")
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["models"], ["gpt-4o", "gpt-image-1"])
-        kwargs = relay_cls.call_args.kwargs
-        self.assertEqual(kwargs["base_url"], "https://relay.test/v1")
-        self.assertEqual(kwargs["api_key"], "sk-form")
 
     def test_load_image_path_and_dataurl(self):
         img_path = os.path.join(self.tmp, "input.jpg")
@@ -859,7 +472,6 @@ class BridgeTests(TempHomeCase):
         self.assertEqual(res2["result"]["image"]["id"], "img_003")
 
     def test_generate_with_stroke_only_mask_and_feather(self):
-        self.api.save_config({"mode": "demo"})
         orig_arr = np.asarray(self.orig)
         spec = {
             "strokes": [{"mode": "add", "size": 0.25, "points": [[0.3, 0.3], [0.6, 0.5]]}],
@@ -873,12 +485,10 @@ class BridgeTests(TempHomeCase):
         self.assertFalse(np.array_equal(new_arr[mask], orig_arr[mask]))
 
     def test_generate_poisson(self):
-        self.api.save_config({"mode": "demo"})
         res = self.api.generate(self.orig_id, "右下角颜色溢出", "instr", self.mask_spec, color_match=True, poisson=True)
         self.assertTrue(res["ok"], res.get("error"))
 
     def test_generate_empty_mask_and_bad_input(self):
-        self.api.save_config({"mode": "demo"})
         empty = self.api.generate(self.orig_id, "d", "i", {"bbox": None, "strokes": []})
         self.assertFalse(empty["ok"])
         self.assertEqual(empty["error"], "蒙版为空，请先框选或涂抹要修改的区域")
@@ -942,13 +552,6 @@ class BridgeTests(TempHomeCase):
     def test_unknown_image_errors(self):
         self.assertFalse(self.api.get_image("img_404")["ok"])
         self.assertTrue(self.api.get_image("img_404")["error"])
-
-    def test_analyze_without_key_returns_clear_error(self):
-        # 不再有演示模式：没配 Key 时给出明确中文提示
-        self.api.provider_factory = None
-        res = self.api.analyze_problem(self.orig_id, "右下角颜色溢出")
-        self.assertFalse(res["ok"])
-        self.assertIn("未配置中转站", res["error"])
 
     def test_color_profile_roundtrip_through_bridge(self):
         p = os.path.join(self.tmp, "tagged.jpg")
@@ -1071,195 +674,6 @@ class ColorProfileTests(unittest.TestCase):
 
 # ---------------------------------------------------------------------------
 # providers: 自适应请求尺寸与降级缓存
-# ---------------------------------------------------------------------------
-
-class AdaptiveEditSizeTests(unittest.TestCase):
-
-    def setUp(self) -> None:
-        providers_mod._reset_edit_size_cache()
-
-    def _provider(self) -> RelayProvider:
-        return RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
-
-    def _ok_png_response(self, side: int = 128) -> FakeResponse:
-        png = make_gradient_png_bytes(side)
-        return FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]})
-
-    @staticmethod
-    def _mask(side: int) -> np.ndarray:
-        mask = np.zeros((side, side), dtype=bool)
-        mask[side // 4: side * 3 // 4, side // 4: side * 3 // 4] = True
-        return mask
-
-    def test_edit_request_side_rule(self):
-        self.assertEqual(providers_mod._edit_request_side(80), 512)
-        self.assertEqual(providers_mod._edit_request_side(300), 512)
-        self.assertEqual(providers_mod._edit_request_side(600), 576)
-        self.assertEqual(providers_mod._edit_request_side(1024), 1024)
-        self.assertEqual(providers_mod._edit_request_side(1500), 1472)
-        self.assertEqual(providers_mod._edit_request_side(3000), 2048)
-
-    def test_edit_size_follows_crop_side_300_and_1500(self):
-        for side, expected in ((300, 512), (1500, 1472)):
-            providers_mod._reset_edit_size_cache()
-            provider = self._provider()
-            provider.session = FakeSession([self._ok_png_response(128)])
-            crop = make_synthetic_image(side, side)
-            out, mode_used = provider.edit(crop, self._mask(side), "instr", "desc")
-            self.assertEqual(mode_used, "masked_edit")
-            self.assertEqual(out.size, (128, 128))
-            kw = provider.session.calls[0][2]
-            self.assertEqual(kw["data"]["size"], f"{expected}x{expected}")
-            self.assertNotEqual(kw["data"]["size"], "1024x1024")
-            img_im = Image.open(io.BytesIO(kw["files"]["image"][1]))
-            mask_im = Image.open(io.BytesIO(kw["files"]["mask"][1]))
-            self.assertEqual(img_im.size, (expected, expected))
-            self.assertEqual(mask_im.size, (expected, expected))
-
-    def test_edit_400_size_degrades_to_auto_and_caches(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            self._ok_png_response(96),
-        ])
-        crop = make_synthetic_image(600, 600)
-        out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode_used, "masked_edit")
-        self.assertEqual(out.size, (96, 96))
-        calls = provider.session.calls
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
-        self.assertEqual(calls[1][2]["data"]["size"], "auto")
-        # auto 仍按裁剪边长上传，蒙版保持存在
-        self.assertIn("mask", calls[1][2]["files"])
-        img_im = Image.open(io.BytesIO(calls[1][2]["files"]["image"][1]))
-        self.assertEqual(img_im.size, (576, 576))
-
-        # 第二次同 (base_url, model)：直接用缓存的 auto，不再浪费被拒的 native 请求
-        provider.session = FakeSession([self._ok_png_response(64)])
-        out2, mode2 = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode2, "masked_edit")
-        self.assertEqual(out2.size, (64, 64))
-        self.assertEqual(len(provider.session.calls), 1)
-        self.assertEqual(provider.session.calls[0][2]["data"]["size"], "auto")
-
-    def test_edit_400_size_degrades_auto_then_1024(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            FakeResponse(400, {"error": {"message": "unsupported resolution"}}),
-            self._ok_png_response(72),
-        ])
-        crop = make_synthetic_image(1500, 1500)
-        out, mode_used = provider.edit(crop, self._mask(1500), "instr", "desc")
-        self.assertEqual(mode_used, "masked_edit")
-        self.assertEqual(out.size, (72, 72))
-        calls = provider.session.calls
-        self.assertEqual([c[2]["data"]["size"] for c in calls],
-                         ["1472x1472", "auto", "1024x1024"])
-        img_im = Image.open(io.BytesIO(calls[2][2]["files"]["image"][1]))
-        mask_im = Image.open(io.BytesIO(calls[2][2]["files"]["mask"][1]))
-        self.assertEqual(img_im.size, (1024, 1024))
-        self.assertEqual(mask_im.size, (1024, 1024))
-        # 缓存 1024 档
-        provider.session = FakeSession([self._ok_png_response(64)])
-        provider.edit(crop, self._mask(1500), "instr", "desc")
-        self.assertEqual(len(provider.session.calls), 1)
-        self.assertEqual(provider.session.calls[0][2]["data"]["size"], "1024x1024")
-
-    def test_edit_returns_model_output_size_unchanged(self):
-        for out_side in (256, 900):
-            providers_mod._reset_edit_size_cache()
-            provider = self._provider()
-            provider.session = FakeSession([self._ok_png_response(out_side)])
-            crop = make_synthetic_image(80, 80)
-            out, _mode = provider.edit(crop, self._mask(80), "instr", "desc")
-            self.assertEqual(out.size, (out_side, out_side))
-            self.assertEqual(out.mode, "RGB")
-
-    def test_edit_size_rejection_keeps_mask_not_prompt_fallback(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "unsupported image size"}}),
-            self._ok_png_response(64),
-        ])
-        crop = make_synthetic_image(600, 600)
-        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode_used, "masked_edit")
-        calls = provider.session.calls
-        self.assertEqual(len(calls), 2)
-        self.assertIn("mask", calls[1][2]["files"])
-        self.assertEqual(calls[1][2]["data"]["size"], "auto")
-
-    def test_edit_mask_rejection_after_size_degrade(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            FakeResponse(400, {"error": {"message": "mask is not supported by this model"}}),
-            self._ok_png_response(64),
-        ])
-        crop = make_synthetic_image(600, 600)
-        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode_used, "prompt_only_fallback")
-        calls = provider.session.calls
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
-        self.assertEqual(calls[1][2]["data"]["size"], "auto")
-        self.assertNotIn("mask", calls[2][2]["files"])
-        self.assertEqual(calls[2][2]["data"]["size"], "auto")
-
-    def test_edit_mask_400_then_size_400_continues_without_mask(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "mask is not supported by this model"}}),
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            self._ok_png_response(64),
-        ])
-        crop = make_synthetic_image(600, 600)
-        _out, mode_used = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode_used, "prompt_only_fallback")
-        calls = provider.session.calls
-        self.assertEqual(len(calls), 3)
-        # 第 1 次带 mask + native；第 2 次立即无 mask + 同档 native；第 3 次无 mask + auto
-        self.assertIn("mask", calls[0][2]["files"])
-        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
-        self.assertNotIn("mask", calls[1][2]["files"])
-        self.assertEqual(calls[1][2]["data"]["size"], "576x576")
-        self.assertNotIn("mask", calls[2][2]["files"])
-        self.assertEqual(calls[2][2]["data"]["size"], "auto")
-
-        # 缓存后第二次调用：直接走无蒙版 + auto，仅 1 次请求
-        provider.session = FakeSession([self._ok_png_response(48)])
-        out2, mode2 = provider.edit(crop, self._mask(600), "instr", "desc")
-        self.assertEqual(mode2, "prompt_only_fallback")
-        self.assertEqual(out2.size, (48, 48))
-        self.assertEqual(len(provider.session.calls), 1)
-        only = provider.session.calls[0][2]
-        self.assertNotIn("mask", only["files"])
-        self.assertEqual(only["data"]["size"], "auto")
-
-    def test_reset_edit_size_cache_renegotiates(self):
-        provider = self._provider()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            self._ok_png_response(64),
-        ])
-        crop = make_synthetic_image(600, 600)
-        provider.edit(crop, self._mask(600), "instr", "desc")
-        providers_mod._reset_edit_size_cache()
-        provider.session = FakeSession([
-            FakeResponse(400, {"error": {"message": "invalid size value"}}),
-            self._ok_png_response(64),
-        ])
-        provider.edit(crop, self._mask(600), "instr", "desc")
-        calls = provider.session.calls
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][2]["data"]["size"], "576x576")
-        self.assertEqual(calls[1][2]["data"]["size"], "auto")
-
-
-# ---------------------------------------------------------------------------
-# imaging: 分块规划、拼接
 # ---------------------------------------------------------------------------
 
 class TilePlanTests(unittest.TestCase):
@@ -1624,7 +1038,7 @@ class BridgeTilesTests(TempHomeCase):
         self.assertTrue(res["ok"], res.get("error"))
         self.assertEqual(len(self.provider.calls), 1)
         self.assertEqual(res["result"]["tiles"], 1)
-        self.assertEqual(res["result"]["note"], "已调用中转站图像编辑接口")
+        self.assertEqual(res["result"]["note"], "已通过 Codex CLI 生成局部补丁")
         self.assertNotIn("块", res["result"]["note"])
 
     def test_generate_only_needed_tile_calls_once(self):
@@ -1698,42 +1112,6 @@ class ProtectionPolicyTests(TempHomeCase):
         analyse = policy.with_analyze_constraints("sys")
         self.assertIn(policy.ANALYZE_PROMPT_CONSTRAINTS_ZH, analyse)
         self.assertEqual(policy.with_analyze_constraints(analyse), analyse)
-
-    def test_every_analyze_request_carries_policy_constraints(self):
-        providers_mod._reset_edit_size_cache()
-        provider = RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
-        content = json.dumps({
-            "issue_type": "色块溢出", "region_text": "右下角", "bbox": [0.4, 0.4, 0.7, 0.7],
-            "interpretation": "右下角颜色溢出", "repair_instruction": "Fix the masked region only.",
-        }, ensure_ascii=False)
-        provider.session = FakeSession([chat_json_response(content)])
-        provider.analyze(self.orig, "右下角颜色溢出")
-        system_msg = provider.session.calls[0][2]["json"]["messages"][0]["content"]
-        self.assertIn(policy.ANALYZE_PROMPT_CONSTRAINTS_ZH, system_msg)
-
-    def test_every_edit_request_carries_policy_constraints(self):
-        providers_mod._reset_edit_size_cache()
-        provider = RelayProvider("https://relay.example.com/v1/", "sk-test-key", "gpt-4o", "gpt-image-1")
-        png = make_edit_png_bytes(64)
-        ok_resp = FakeResponse(200, {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]})
-        crop = make_synthetic_image(80, 80)
-        mask = np.zeros((80, 80), dtype=bool)
-        mask[20:60, 20:60] = True
-
-        # 带蒙版的常规路径
-        provider.session = FakeSession([ok_resp])
-        provider.edit(crop, mask, "Repair the masked region only.", "desc")
-        prompt = provider.session.calls[0][2]["data"]["prompt"]
-        self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, prompt)
-
-        # 中转站不支持蒙版时的纯提示词退化路径也必须带约束
-        providers_mod._reset_edit_size_cache()
-        reject_mask = FakeResponse(400, {"error": {"message": "mask is not supported for this model"}})
-        provider.session = FakeSession([reject_mask, ok_resp])
-        _out, mode_used = provider.edit(crop, mask, "Repair the masked region only.", "desc")
-        self.assertEqual(mode_used, "prompt_only_fallback")
-        self.assertEqual(len(provider.session.calls), 2)
-        self.assertIn(policy.EDIT_PROMPT_CONSTRAINTS_EN, provider.session.calls[1][2]["data"]["prompt"])
 
     def test_diff_report_zero_tolerance(self):
         a = np.zeros((10, 10, 3), dtype=np.uint8)

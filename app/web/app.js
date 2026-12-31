@@ -52,9 +52,8 @@
       'toolPill', 'btnClearMask', 'brushRange', 'descInput', 'hintChip', 'btnClearHint', 'btnAnalyze', 'issueTag',
       'interpText', 'instrInput', 'featherRange', 'featherOut', 'chkColor', 'chkPoisson', 'btnGenerate',
       'btnRedescribe', 'resultNote', 'resultMode', 'resultElapsed', 'exportFmt', 'exportQuality', 'btnExport', 'btnNextFix',
-      'btnDiscard', 'settingsModal', 'btnCloseSettings', 'cfgBase', 'cfgKey', 'cfgChat', 'cfgImage',
-      'btnTest', 'testResult', 'btnSaveCfg', 'btnCancelCfg', 'toasts', 'btnClearMask',
-      'btnFetchModels', 'fetchResult', 'chatModelList', 'imageModelList', 'stageHint', 'filmstrip', 'keyHint',
+      'btnDiscard', 'settingsModal', 'btnCloseSettings', 'cliInfo',
+      'btnTest', 'testResult', 'btnCancelCfg', 'toasts', 'btnClearMask', 'stageHint', 'filmstrip',
       'btnUndo', 'btnRedo', 'btnPeek', 'zoomHud', 'btnZoomOut', 'zoomPct', 'btnZoomIn', 'btnFit',
       'layersBlock', 'layersList',
     ].forEach((id) => { el[id] = document.getElementById(id); });
@@ -78,7 +77,7 @@
   /* ------------------------------ 预览桥（仅供无后端时做界面截图核验，?preview=1 启用） ------------------------------ */
   const SAMPLE = 'assets/sample.jpg';
   const MockBridge = (() => {
-    let cfg = { base_url: 'https://relay.example.com/v1', chat_model: 'gpt-4o', image_model: 'gpt-image-1', has_key: true, key_source: 'config', env_key: '' };
+    const cfg = {project:'修图', model:'gpt-6.2-sol', effort:'high'};
     const images = {
       m_001: { id: 'm_001', name: 'sample.jpg', width: 1600, height: 1067, preview: SAMPLE, color_profile: 'sRGB', has_icc: false, locked: true, is_original: true, edit_id: null, root_id: 'm_001' },
     };
@@ -158,17 +157,8 @@
     };
     return {
       async bootstrap() { return ok({ version: '0.1.0-preview', config: clone(cfg) }); },
-      async save_config(patch) {
-        const p = patch || {};
-        if (p.api_key) cfg.has_key = true;
-        ['base_url', 'chat_model', 'image_model'].forEach((k) => { if (p[k]) cfg[k] = p[k]; });
-        return ok({ config: clone(cfg) });
-      },
       async test_connection() {
         return ok({ detail: '连接正常（界面预览数据）' });
-      },
-      async list_models() {
-        return ok({ models: ['gpt-4o', 'gpt-4.1', 'gpt-4o-mini', 'gpt-5', 'o3', 'o4-mini', 'gpt-image-1', 'gpt-image-1-mini', 'dall-e-3', 'flux-kontext-pro', 'seedream-4'] });
       },
       async pick_image() { resetMock(); return ok({ image: clone(images.m_001) }); },
       async load_image_path() { resetMock(); return ok({ image: clone(images.m_001) }); },
@@ -243,7 +233,7 @@
             label,
             mode_used: 'masked_edit',
             elapsed_ms: 1240,
-            note: '已调用中转站图像编辑接口（界面预览数据）',
+            note: '已生成局部补丁（界面预览数据）',
             edit_id: editId,
             overlaps,
           },
@@ -329,8 +319,8 @@
   const DeadBridge = (() => {
     const fail = async () => ({ ok: false, error: BRIDGE_ERROR });
     return {
-      bootstrap: async () => ({ ok: false, error: BRIDGE_ERROR, config: { base_url: '', chat_model: '', image_model: '', mode: 'demo', has_key: false } }),
-      save_config: fail, test_connection: fail, list_models: fail, pick_image: fail, load_image_path: fail,
+      bootstrap: async () => ({ ok: false, error: BRIDGE_ERROR, config: {} }),
+      test_connection: fail, pick_image: fail, load_image_path: fail,
       import_image_dataurl: fail, analyze_problem: fail, generate: fail, get_image: fail,
       export_image: fail, export_image_path: fail, app_info: fail,
       list_edits: fail, set_edit_enabled: fail, remove_edit: fail, regenerate_edit: fail, check_edits: fail,
@@ -371,10 +361,8 @@
 
   function applyConfigChips() {
     const c = S.config || {};
-    const live = !!c.has_key;
-    el.modeChip.classList.toggle('live', live);
-    el.modeText.textContent = live ? '已连接' : '未配置';
-    el.modeChip.title = live ? '已配置中转站，解析与重绘走接口' : '未填写中转站地址或 API Key，点击右上角设置填写';
+    el.modeText.textContent = c.model ? c.model + ' · ' + c.effort : 'Codex CLI';
+    el.modeChip.title = c.project || 'Codex CLI';
   }
 
   function syncToolUi() {
@@ -1313,11 +1301,6 @@
 
   async function onAnalyze() {
     if (S.busy) return;
-    if (!S.config || !S.config.has_key) {
-      toast('请先在设置中填写中转站地址与 API Key', 'error');
-      openSettings();
-      return;
-    }
     const desc = el.descInput.value.trim();
     if (!desc) {
       toast('请先描述要修改的问题', 'error');
@@ -1356,11 +1339,6 @@
     if (S.busy) return;
     if (!S.baseId) return;
     const patch = studio.patchOptions();
-    if (!patch && (!S.config || !S.config.has_key)) {
-      toast('请先配置图像服务，或选择本地补丁', 'error');
-      openSettings();
-      return;
-    }
     if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
       return;
@@ -1480,99 +1458,12 @@
   /* ------------------------------ 设置 ------------------------------ */
   function openSettings() {
     const c = S.config || {};
-    el.cfgBase.value = c.base_url || '';
-    el.cfgChat.value = c.chat_model || '';
-    el.cfgImage.value = c.image_model || '';
-    el.cfgKey.value = '';
-    const fromEnv = c.key_source === 'env';
-    el.cfgKey.disabled = fromEnv;
-    el.keyHint.hidden = !fromEnv;
-    if (fromEnv) {
-      el.cfgKey.placeholder = '已通过环境变量 ' + (c.env_key || 'LOCALRETOUCH_API_KEY') + ' 设置';
-      el.keyHint.textContent = '当前 API Key 由环境变量 ' + (c.env_key || 'LOCALRETOUCH_API_KEY') + ' 提供，软件不会把它写入本地配置文件，也不允许在这里覆盖。';
-    } else {
-      el.cfgKey.placeholder = c.has_key ? '已保存，留空保持不变' : '填入你的 Key';
-    }
+    el.cliInfo.textContent = [c.project, c.model, c.effort].filter(Boolean).join(' · ');
     el.testResult.textContent = '';
-    el.testResult.className = 'test-result';
-    el.fetchResult.textContent = '从当前中转站拉取可用模型列表';
-    el.fetchResult.className = 'test-result';
-    el.chatModelList.innerHTML = '';
-    el.imageModelList.innerHTML = '';
     el.settingsModal.hidden = false;
-    el.cfgBase.focus();
+    el.btnTest.focus();
   }
   function closeSettings() { el.settingsModal.hidden = true; }
-
-  function classifyModels(list) {
-    const chat = [];
-    const image = [];
-    const IMAGE_RE = /(image|dall-?e|flux|seedream|imagen|banana|sdxl|stable-?diffusion|midjourney|kolors|wanx|recraft|ideogram|cogview)/i;
-    list.forEach((id) => { (IMAGE_RE.test(id) ? image : chat).push(id); });
-    if (!image.length) image.push.apply(image, list.slice(0, Math.min(3, list.length)));
-    if (!chat.length) chat.push.apply(chat, list.slice(0, Math.min(3, list.length)));
-    return { chat, image };
-  }
-
-  function fillDatalist(dl, items) {
-    dl.innerHTML = '';
-    items.forEach((m) => {
-      const opt = document.createElement('option');
-      opt.value = m;
-      dl.appendChild(opt);
-    });
-  }
-
-  async function onFetchModels() {
-    el.btnFetchModels.disabled = true;
-    el.fetchResult.className = 'test-result';
-    el.fetchResult.textContent = '正在获取…';
-    try {
-      const r = await S.api.list_models(el.cfgBase.value.trim(), el.cfgKey.value.trim());
-      if (!r || !r.ok) {
-        el.fetchResult.className = 'test-result err';
-        el.fetchResult.textContent = (r && r.error) || '获取失败';
-        return;
-      }
-      const models = Array.isArray(r.models) ? r.models : [];
-      if (!models.length) {
-        el.fetchResult.className = 'test-result err';
-        el.fetchResult.textContent = '中转站没有返回可用模型';
-        return;
-      }
-      const grouped = classifyModels(models);
-      fillDatalist(el.chatModelList, grouped.chat);
-      fillDatalist(el.imageModelList, grouped.image);
-      el.fetchResult.className = 'test-result ok';
-      el.fetchResult.textContent = '已获取 ' + models.length + ' 个模型，点模型输入框选择';
-      el.fetchResult.title = models.join(', ');
-    } catch (e) {
-      el.fetchResult.className = 'test-result err';
-      el.fetchResult.textContent = '获取失败：' + (e && e.message ? e.message : e);
-    } finally {
-      el.btnFetchModels.disabled = false;
-    }
-  }
-
-  async function onSaveConfig() {
-    const patch = {
-      base_url: el.cfgBase.value.trim(),
-      chat_model: el.cfgChat.value.trim(),
-      image_model: el.cfgImage.value.trim(),
-    };
-    const key = el.cfgKey.disabled ? '' : el.cfgKey.value.trim();
-    if (key) patch.api_key = key;
-    try {
-      const r = await S.api.save_config(patch);
-      if (!r || !r.ok) { toast((r && r.error) || '保存失败', 'error'); return; }
-      S.config = r.config;
-      applyConfigChips();
-      toast('设置已保存', 'ok');
-      closeSettings();
-    } catch (e) {
-      toast('保存失败：' + (e && e.message ? e.message : e), 'error');
-    }
-  }
 
   async function onTestConnection() {
     el.btnTest.disabled = true;
@@ -1619,9 +1510,7 @@
     el.btnSettings.addEventListener('click', openSettings);
     el.btnCloseSettings.addEventListener('click', closeSettings);
     el.btnCancelCfg.addEventListener('click', closeSettings);
-    el.btnSaveCfg.addEventListener('click', onSaveConfig);
     el.btnTest.addEventListener('click', onTestConnection);
-    el.btnFetchModels.addEventListener('click', onFetchModels);
     el.settingsModal.addEventListener('mousedown', (e) => { if (e.target === el.settingsModal) closeSettings(); });
     document.addEventListener('keydown', (e) => {
       if (document.querySelector('#workbench[open]')) return;
@@ -1909,7 +1798,7 @@
     let boot = null;
     try { boot = await api.bootstrap(); } catch (e) { boot = { ok: false, error: String(e) }; }
     if (boot && boot.ok) S.config = boot.config;
-    else S.config = { base_url: '', chat_model: '', image_model: '', mode: 'demo', has_key: false };
+    else S.config = {};
     applyConfigChips();
     if (dead) {
       el.modeChip.classList.remove('live');
