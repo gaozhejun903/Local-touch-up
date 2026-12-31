@@ -106,6 +106,8 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
         self.limits = {}
         self.jobs = {}
         self.fusions = {}
+        self._adobe_jobs = {}
+        self._adobe_ready = None
         self.film_counter = 0
         self.film = film
         self.images: dict[str, Image.Image] = {}
@@ -323,6 +325,11 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             raw = color.pop("_raw_pixels", None)
             image_id = self._store_image(img, Path(name).name, {"parent_id": None, "label": "原图", "color": color})
             self._register_origin(image_id, img, raw)
+            # A fresh original invalidates outstanding previews, even at identical dimensions.
+            for uid in list(self.fusions):
+                self.fusion_cancel(uid)
+            for key in list(self._adobe_jobs):
+                self.adobe_stop(key)
             self.sources[image_id] = dict(path=path, record=record, data=None if path else data)
             return {"ok": True, "image": self._image_info(image_id)}
         except Exception as exc:  # noqa: BLE001

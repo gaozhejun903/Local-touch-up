@@ -67,7 +67,12 @@ class HostTests(unittest.TestCase):
                             timeout=0.15,
                         )
 
-                    with patch.object(film, "get_host", return_value=host):
+                    # Only the Python fake can run in this block. Exercise its
+                    # protocol even when the surrounding session disables Vulkan.
+                    with (
+                        patch.object(film, "get_host", return_value=host),
+                        patch.dict(os.environ, LOCALRETOUCH_NO_GPU="0"),
+                    ):
                         try:
                             if mode in ("ok", "crash"):
                                 for strength, values in [

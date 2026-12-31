@@ -194,7 +194,17 @@ dialog.fusion[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:
 .fusion h2{font-size:20px}
 .fusion .workgrid{grid-template-columns:minmax(0,1fr) clamp(230px,25vw,310px)}
 .fusion .workcontrols, .fusion footer span{color:var(--secondary);font-size:13px}
-.fusion input{display:block;width:100%;margin-top:6px}
+.fusion input[type=number]{display:block;width:100%;margin-top:6px}
+.fusion .workcontrols label:has(input[type=checkbox]){display:flex;align-items:center;gap:7px}
+.fusion .workcontrols input[type=checkbox]{width:15px;height:15px;margin:0;flex:none}
+.fusion .workcontrols p.hint{margin:7px 0}
+.fusion #variants{grid-template-columns:repeat(2,minmax(0,1fr))}
+.fusion #variants .btn{font-size:12px;padding:6px 7px;line-height:1.4;min-width:0}
+.fusion #variants .btn.chosen{box-shadow:inset 3px 0 var(--accent)}
+.fusion #retry{background:#eaf2ff;color:#1251a6;border-color:#a6c7f3}
+.fusion #retry:hover{background:#dceaff}
+.fusion #previewStatus{overflow-wrap:anywhere}
+.fusion footer .btn{flex:none}
 #cropView{position:absolute;inset:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
 #cropView img{margin:auto;object-fit:contain;display:block}
 #variants{display:grid;gap:6px}
@@ -207,3 +217,19 @@ dialog.fusion[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:
 #inspector .panel-actions{backdrop-filter:none}
 #workbench select{width:100%}
 #workbench .btn.ghost.chosen,#polygon.chosen{background:var(--accent-soft);color:var(--accent);border-color:#7da9ff}
+
+.remote-dialog{padding:24px;border:1px solid var(--hairline);border-radius:14px;background:white;color:var(--text);width:min(460px,90vw);box-shadow:0 16px 60px #21345726}
+.remote-dialog::backdrop{background:#4761874d}
+.remote-dialog h2{font-size:19px;margin:0}
+.remote-dialog p{font-size:14px;line-height:1.7;color:var(--secondary)}
+.remote-dialog footer{display:flex;gap:10px;justify-content:flex-end}
+#cloudInfo{overflow-wrap:anywhere}
+
+.fusion #evaluation {white-space:pre-line;line-height:1.65;margin:0;padding:9px;background:#eef6ff;color:#225286;border-radius:8px;font-variant-numeric:tabular-nums}
+.fusion #evaluation.review {background:#fff5e3;color:#835019}
+#manualBox {border:1px solid #dbe4ef;background:#fff;border-radius:10px;padding:10px}
+#manualBox summary {font-weight:600;color:#1d477a;cursor:pointer}
+#manualBox[open] summary {margin-bottom:12px}
+.side-fields {display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:6px;align-items:center;margin-top:12px}
+.fusion .side-fields input[type=number] {min-width:0;width:100%;margin:0;padding:6px 2px 6px 6px;font-size:13px}
+#variants .btn {white-space:normal;height:auto;min-height:32px;text-align:left}

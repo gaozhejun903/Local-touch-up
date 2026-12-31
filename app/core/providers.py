@@ -331,3 +331,26 @@ class CodexProvider:
 
 def get_provider(cfg):
     return CodexProvider()
+
+
+def adobe_patch(rgb, mask, instruction, cancel=None, progress=None):
+    """Upload one metadata-free reference crop. Only the local compositor can commit pixels."""
+    from .adobe import AdobeError, Connector
+
+    if not instruction.strip() or not np.any(mask):
+        raise AdobeError("请指定目标并填写 Adobe 修复指令")
+    box = Image.fromarray(mask).getbbox()
+    prompt = policy.with_edit_constraints(
+        instruction.strip() + f"\nTarget is bounded by {box} in this {rgb.width}x{rgb.height} crop "
+        "(left,top,right,bottom in pixels from top left). Only edit the described target "
+        "within this boundary. The exact mask is enforced by LocalRetouch on import."
+    )
+    clean = rgb.copy()
+    clean.info.clear()
+    stream = io.BytesIO()
+    clean.save(stream, "PNG", icc_profile=imaging.srgb_icc_bytes())
+    try:
+        with Connector(cli_path(), cancel, progress) as client:
+            return client.edit(stream.getvalue(), prompt)
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise AdobeError("无法识别 Adobe 响应，请检查连接器版本或使用裁片往返") from None

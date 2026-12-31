@@ -1360,8 +1360,10 @@
     if (S.busy) return;
     if (!S.baseId) return;
     const route=document.getElementById('route').value;
-    const patch = route==='codex'?null:studio.patchOptions();
-    if(route!=='codex'&&!patch){toast('请先导入补丁文件','warn');return;}
+    const fromFile=['file','adobe'].includes(route);
+    const patch=fromFile?studio.patchOptions():null;
+    if(fromFile&&!patch){toast('请先导入补丁文件','warn');return;}
+    if(route==='cloud' && S.mock){toast('云端生成需要桌面端连接','warn');return;}
     const preview=!S.mock && !patch?.direct && document.getElementById('blendMode').value!=='legacy';
     if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
@@ -1376,6 +1378,10 @@
       if (!S.mock) {const confirmed=await S.api.confirm_limit(S.baseId,S.hintBox);if(!confirmed.ok) throw Error(confirmed.error);}
       const spec={...S.maskSpec,patch,limit:S.hintBox,feather:Number(el.featherRange.value)};
       el.loadingText.textContent=patch?'正在读取补丁…':'正在生成局部补丁…';
+      if(route==='cloud'){
+        spec.patch=await studio.fusion.cloud(S.baseId,spec,instruction);
+        if(!spec.patch){setState('confirm');el.instrInput.value=instruction;return;}
+      }
       const r=preview ? await studio.fusion.preview(S.baseId,spec,description,instruction)
         : await S.api.generate(S.baseId,description,instruction,spec,S.colorMatch,S.poisson);
       if(preview&&!r){setState('confirm');el.instrInput.value=instruction;return;}

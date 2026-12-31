@@ -7,7 +7,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-VERSION = "fusion-1"
+from . import seams
+
+VERSION = "fusion-2"
 TITLES = {"A": "向内羽化", "B": "分区校色", "C": "多尺度", "D": "泊松", "E": "亮度匹配"}
 MODES = {"smart": "ABCDE", "distance": "A", "multi": "C", "poisson": "D"}
 
@@ -55,6 +57,25 @@ def register(base, src, ref):
     pts = cv2.goodFeaturesToTrack(a, 600, 0.015, 9, mask=allowed)
     if pts is None or len(pts) < 16:
         return unchanged("稳定角点不足")
+    # Repeated panes create good optical flow with multiple equally good matches.
+    # Compare small reference patches at dispersed corners, without sampling the repair.
+    locations = pts[:, 0].astype(int)
+    locations = locations[
+        (locations.min(axis=1) >= 6)
+        & (locations[:, 0] < a.shape[1] - 6)
+        & (locations[:, 1] < a.shape[0] - 6)
+    ]
+    if len(locations) >= 16:
+        points = locations[:: max(1, len(locations) // 256)][:256]
+        patches = np.float32(
+            [a[y - 6 : y + 7, x - 6 : x + 7].ravel() for x, y in points]
+        )
+        patches -= patches.mean(axis=1, keepdims=True)
+        patches /= np.maximum(1, np.linalg.norm(patches, axis=1, keepdims=True))
+        correlations = patches @ patches.T
+        np.fill_diagonal(correlations, 0)
+        if np.mean(correlations.max(axis=1) > 0.995) > 0.5:
+            return unchanged("重复纹理存在多组匹配，保留原位置")
     q, st, err = cv2.calcOpticalFlowPyrLK(a, b, pts, None, winSize=(13, 13), maxLevel=1)
     valid = (st.ravel() == 1) & (err.ravel() < 18)
     x, y = pts[valid, 0], q[valid, 0]
@@ -210,11 +231,38 @@ def correction(base, src, mask, ref, opts):
             fit[0] = np.median(residual, axis=0)
         iy, ix = np.where(inside)
         value = fit[0] + ix[:, None] / w * fit[1] + iy[:, None] / h * fit[2]
+        # A patch can carry two opposing exposure offsets across an otherwise
+        # continuous pane. Preserve a reliable column profile when its upper
+        # and lower reference samples agree, instead of imposing one plane.
+        paired = 0
+        if np.ptp(samples[:, 0]) > 3 and len(samples) > 128:
+            top = inside.argmax(0)
+            bottom = inside.shape[0] - 1 - inside[::-1].argmax(0)
+            cols = inside.any(axis=0)
+            sums = []
+            for valid in (yy < top[xx], yy > bottom[xx]):
+                count = np.bincount(xx[valid], minlength=len(cols))
+                avg = np.bincount(
+                    xx[valid], weights=samples[valid, 0], minlength=len(cols)
+                ) / np.maximum(count, 1)
+                sums.append((count, avg))
+            (na, upper), (nb, lower) = sums
+            agree = cols & (na >= 5) & (nb >= 5) & (np.abs(upper - lower) < 2)
+            paired = int(agree.sum())
+            if paired >= max(24, 0.65 * cols.sum()):
+                avg = (upper + lower) / 2
+                profile = np.interp(
+                    np.arange(len(cols)), np.where(agree)[0], avg[agree]
+                )
+                profile = cv2.GaussianBlur(profile[None, :], (5, 1), 1)[0]
+                if np.ptp(profile) > 3:
+                    value[:, 0] = profile[ix]
         field[sl][inside] = value.clip([-15, -6, -6], [15, 6, 6])
         regions.append(
             {
                 "samples": len(samples),
                 "cells": len(rows),
+                "paired_columns": paired,
                 "limited": bool((np.abs(value) > [15, 6, 6]).any()),
             }
         )
@@ -242,7 +290,7 @@ def texture(base, img, ref, alpha, opts, origin):
     def measure(y, allowed):
         grad = cv2.magnitude(cv2.Sobel(y, -1, 1, 0), cv2.Sobel(y, -1, 0, 1)) / 8
         flat = allowed & (grad < 5) & (y > 12) & (y < 237)
-        if flat.sum() < 1024:
+        if not seams.enough_blocks(flat):
             return None
         noise = cv2.Laplacian(y, -1)[flat] / math.sqrt(20)
         sig = float(np.median(np.abs(noise - np.median(noise))) / 0.6745)
@@ -285,73 +333,201 @@ def texture(base, img, ref, alpha, opts, origin):
     return out, final[0] / want[0] if final else None
 
 
-def assess(base, src, out, m, ref, dist, ratio):
-    # Residual steps over a 16 px strip, measured against the actual underlying gradient.
-    y = gray(base).astype(np.float32)
-    delta = lab(out) - lab(base)
-    step = (
-        np.maximum(
-            np.abs(cv2.Sobel(delta[:, :, 0], -1, 1, 0)),
-            np.abs(cv2.Sobel(delta[:, :, 0], -1, 0, 1)),
-        )
-        / 8
-    )
-    boundary = m & (dist < 1.5)
-    strip = m & (dist <= 16)
-    usable = cv2.dilate(ref.astype("uint8"), np.ones((5, 5), np.uint8)).astype(bool)
-    valid = boundary & usable
-    coverage = float(valid.sum() / max(1, boundary.sum()))
-    grad = (
-        np.maximum(np.abs(cv2.Sobel(y, -1, 1, 0)), np.abs(cv2.Sobel(y, -1, 0, 1))) / 8
-    )
-    smooth = strip & (grad < 10)
-    yy, xx = np.where(smooth)
-    segments = []
-    if len(xx):
-        groups = (yy // 24) * (m.shape[1] // 24 + 1) + xx // 24
-        order = np.argsort(groups)
-        for g in np.split(order, np.flatnonzero(np.diff(groups[order])) + 1):
-            if len(g) < 8:
-                continue
-            v = step[yy[g], xx[g]]
-            peak = g[v.argmax()]
-            segments.append(
-                [round(float(np.percentile(v, 95)), 3), int(xx[peak]), int(yy[peak])]
-            )
-    segments.sort(reverse=True)
-    cost = None
-    if segments and coverage >= 0.6:
-        cost = segments[0][0] + (
-            min(3, abs(math.log(max(0.01, ratio))) / math.log(1.25)) * 0.15
-            if ratio is not None
-            else 0
-        )
-    core = m & (dist >= max(1, float(dist.max()) * 0.55))
-    change = float(np.abs(delta[core]).mean())
-    goal = float(np.abs(src[core].astype(float) - base[core]).mean())
-    changed = int(np.any(base != out, axis=2).sum())
-    heat = out.copy()
-    heat[strip] = cv2.applyColorMap(
-        np.clip(step * 38, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO
-    )[:, :, ::-1][strip]
-    return {
-        "score": None if cost is None else round(cost, 3),
-        "coverage": round(coverage, 3),
-        "worst": segments[:6],
-        "changed": changed,
-        "noise_ratio": ratio,
-        "review": bool(not changed or cost is None or cost > 3 or change < 0.03 * goal),
-        "core_change": round(change, 3),
-    }, heat
+def _ramp(t):
+    u = np.clip(t, 0.0, 1.0)
+    return u * u * (3 - 2 * u)
 
 
-def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda: None):
+def side_controls(options):
+    sides = []
+    for side in ("left", "right"):
+        values = options.get(side) or {}
+        item = []
+        for k, limit, low in (
+            ("light", 15, -15),
+            ("a", 6, -6),
+            ("b", 6, -6),
+            ("width", 128, 0),
+            ("entry", 256, 0),
+        ):
+            value = float(values.get(k, 0))
+            if not math.isfinite(value) or not low <= value <= limit:
+                raise ValueError("两侧颜色或过渡宽度超出允许范围")
+            item.append(value)
+        sides.append(item)
+    return sides
+
+
+def side_patch(src, m, dist, sides):
+    """Manual endpoint correction in Lab, retaining the source as an independent comparison."""
+    left, right = np.asarray(sides, np.float32)
+    x, _, r, _ = Image.fromarray(m).getbbox()
+    axis = np.arange(m.shape[1], dtype=np.float32)
+    # Limit interpolation to a central band. A locked vertical bar separates the two fields.
+    t = _ramp(((axis - x) / max(1, r - x - 1) - 0.4) * 5)
+    gaps = np.flatnonzero(~m[:, x:r].any(axis=0))
+    if gaps.size:
+        split = gaps[np.argmin(np.abs(gaps - (r - x) / 2))]
+        if 0.25 * (r - x) <= split <= 0.75 * (r - x):
+            t = (axis >= x + split).astype(np.float32)
+    settings = (1 - t[:, None]) * left + t[:, None] * right
+    out = src.copy()
+    if np.any(settings[:, :3]):
+        y, xs = np.where(m)
+        lab_values = lab(src)[y, xs] + settings[xs, :3]
+        rgb = cv2.cvtColor(lab_values[None], cv2.COLOR_LAB2RGB)[0]
+        out[y, xs] = np.rint(rgb.clip(0, 1) * 255).astype("uint8")
+    width = settings[:, 3]
+    weight = np.where(width > 0, _ramp((dist - 1) / np.maximum(0.001, width)), 1.0) * m
+    for n, dx in ((left[4], axis - x), (right[4], r - 1 - axis)):
+        if n > 0:
+            weight *= _ramp(dx / n)
+    return out, weight.astype(np.float32)
+
+
+def adaptive(base, src, m, dist, width):
+    # Near a projected light, blending high-chroma original pixels back in
+    # creates a coloured outline. Fade on compatible material only.
+    before = lab(base)
+    after = lab(src)
+    chroma = np.linalg.norm(before[:, :, 1:] - after[:, :, 1:], axis=2)
+    delta = np.abs(before[:, :, 0] - after[:, :, 0])
+    incompatible = np.maximum(_ramp((chroma - 7) / 14), _ramp((delta - 18) / 20))
+    # Smooth evidence inwards, without reading untrusted colours outside the mask.
+    strength = cv2.GaussianBlur(incompatible * m, (0, 0), 1.2) / np.maximum(
+        0.001, cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.2)
+    )
+    w = max(2, min(8, width))
+    ordinary = _ramp((dist - 1) / w)
+    return m * np.maximum(ordinary, np.maximum(incompatible, strength))
+
+
+def surface_fill(src, m):
+    """Opt-in material extension. Never resample the base or borrow from protected holes."""
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+    if n != 2 or stats[1, cv2.CC_STAT_AREA] < 512:
+        return None
+    x, y, w, h, _ = stats[1]
+    region = m[y : y + h, x : x + w]
+    if w < 64 or np.any(
+        np.diff(region.astype(np.int8), axis=0).astype(bool).sum(0) > 2
+    ):
+        return None
+    top = region.argmax(0)
+    bottom = h - 1 - region[::-1].argmax(0)
+    if not np.array_equal(bottom - top + 1, region.sum(axis=0)):
+        return None
+    part = src[y : y + h, x : x + w]
+    ab = lab(part)[:, :, 1:]
+    center = np.median(ab[region], axis=0)
+    if np.linalg.norm(center) < 10:
+        return None
+    same = region & (np.linalg.norm(ab - center, axis=2) < 19)
+    if same.sum() < 0.60 * region.sum():
+        return None
+    # Estimate the first and last rows supported by the material in each column.
+    # Keep vertical panel joints. Extrapolate short missing tips from the nearest valid column.
+    usable = np.flatnonzero(
+        same.sum(axis=0) >= np.maximum(3, 0.25 * region.sum(axis=0))
+    )
+    if len(usable) < w * 0.80:
+        return None
+    grid = np.arange(w)
+    i = np.searchsorted(usable, grid)
+    a, b = usable[np.maximum(i - 1, 0)], usable[np.minimum(i, len(usable) - 1)]
+    xx = np.where(grid - a <= b - grid, a, b)
+    if np.max(np.abs(xx - grid)) > min(40, 0.06 * w):
+        return None
+    lo, hi = same.argmax(0)[xx], h - 1 - same[::-1].argmax(0)[xx]
+    yy, xx0 = np.where(region)
+    start, end = lo[xx0], hi[xx0]
+    margin = np.minimum(6, (end - start) // 3)
+    # The very last row is often anti-aliased glass. Use a robust interior
+    # sample at each end, preserving panel joints and the original central shading.
+    lower = yy > end - margin
+    upper = yy < start + margin
+    use = lower | upper | (xx[xx0] != xx0)
+    sy = np.clip(yy, start + margin, end - margin)
+    result = src.copy()
+    rows = sy[use, None] + np.arange(-3, 4)
+    rows = np.clip(
+        rows, start[use, None] + margin[use, None], end[use, None] - margin[use, None]
+    )
+    result[y + yy[use], x + xx0[use]] = np.median(
+        part[rows, xx[xx0[use], None]], axis=1
+    ).astype(np.uint8)
+    count = int(use.sum())
+    return result, count
+
+
+def border_soften(base, material, mask, ref):
+    # A narrow anti-aliased transition uses only the external, unprotected reference.
+    # Blending against the original inside the mask would reintroduce projection spill.
+    def blur(field):
+        return cv2.GaussianBlur(field, (5, 5), 0.85, borderType=cv2.BORDER_CONSTANT)
+
+    available = blur(ref.astype(np.float32))
+    ring = mask & (available > 0.045)
+    if not ring.any():
+        return material
+    bg = blur(base.astype(np.float32) * ref[..., None])
+    amount = np.minimum(0.48, available[ring])[:, None]
+    out = material.copy()
+    out[ring] = (
+        np.rint(
+            material[ring] * (1 - amount) + amount * bg[ring] / available[ring, None]
+        )
+        .clip(0, 255)
+        .astype(np.uint8)
+    )
+    return out
+
+
+def _memory_limit(size, mode):
+    import psutil
+
+    budget = psutil.virtual_memory().available
+    if size * 185 > budget:
+        raise ValueError("内存不足，未提交修复。请减小选区或关闭其他程序")
+    return mode == "smart" and size * 360 > budget
+
+
+def manual_preview(base, src, mask, dist, ref, options, filled=None):
+    """Same manual path for transient preview and the full candidate comparison."""
+    sides = side_controls(options)
+    image = filled if filled is not None else src
+    tuned, weight = side_patch(image, mask, dist, sides)
+    if filled is not None:
+        tuned = border_soften(base, tuned, mask, ref)
+    output = base.copy()
+    if not np.array_equal(base, src):
+        bg = linear(base[mask])
+        output[mask] = encode(bg + (linear(tuned[mask]) - bg) * weight[mask, None])
+    return output, weight
+
+
+def compare(
+    base,
+    source,
+    mask,
+    opts,
+    origin=(0, 0),
+    excluded=None,
+    check=lambda: None,
+    cache=None,
+    progress=lambda stage: None,
+):
     started = time.monotonic()
     if not mask.any():
         raise ValueError("可写区为空")
     if mask.size > 7500000:
         raise ValueError("智能融合参考区过大，请缩小选区或选择兼容旧版")
     mode = opts.get("mode", "smart")
+    if mode not in MODES:
+        raise ValueError("未知融合模式")
+    limited = _memory_limit(mask.size, mode)
+    sides = side_controls(opts)
+    manual = bool(opts.get("manual"))
     x, y, r, b = Image.fromarray(mask).getbbox()
     band = max(8, min(96, round(0.08 * min(r - x, b - y))))
     width = opts.get("width")
@@ -362,14 +538,35 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
     ref = ~mask
     if excluded is not None:
         ref = ref & ~excluded
-    if opts.get("align", True):
-        src, support, reg = register(base, source, ref)
-    else:
-        src, support, reg = (
-            source,
-            np.ones_like(mask),
-            {"applied": False, "reason": "未开启配准"},
+    # Each cache belongs to a single immutable preview session. Do not share
+    # between documents, revisions, masks, colour conversions or user sessions.
+    if cache is None:
+        cache = {}
+    progress("核对补丁坐标与参考区")
+    align = bool(opts.get("align", True))
+    signature = (
+        VERSION,
+        id(base),
+        id(source),
+        id(mask),
+        id(excluded),
+        tuple(origin),
+        align,
+    )
+    reuse = cache.get("signature") == signature and "grid" in cache
+    if not reuse:
+        cache.clear()
+        grid = (
+            register(base, source, ref)
+            if align
+            else (
+                source,
+                np.ones_like(mask),
+                {"applied": False, "reason": "未开启配准"},
+            )
         )
+        cache.update(signature=signature, grid=grid)
+    src, support, reg = cache["grid"]
     m = mask & support
     if not m.any():
         raise ValueError("配准后没有有效覆盖")
@@ -382,6 +579,10 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
     alpha = feather(m, width)
     dist = cv2.distanceTransform(m.astype("uint8"), cv2.DIST_L2, 5)
     warnings = []
+    if limited:
+        warnings.append("可用内存较少，仅比较原分辨率普通候选")
+    progress("分析边界、结构与纹理")
+    sampling = seams.Boundary(base, src, m, ref, dist)
     # A returned, already blended patch can agree perfectly outside the mask
     # while still losing the actual correction if feathered a second time.
     perimeter = m & (dist <= 3)
@@ -395,8 +596,11 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
         warnings.append("补丁边缘变化较大，羽化可能带回原色。请对照零过渡结果。")
     if not np.array_equal(m, mask):
         warnings.append("无覆盖区域已保留底图")
-    if mode in ("smart", "multi"):
-        color, luma, regions, ref = correction(base, src, m, ref, opts)
+    if not limited and mode in ("smart", "multi"):
+        tuning = tuple(bool(opts.get(k, True)) for k in ("partition", "light", "tint"))
+        if cache.get("tuning") != tuning:
+            cache.update(tuning=tuning, corrected=correction(base, src, m, ref, opts))
+        color, luma, regions, ref = cache["corrected"]
         if not regions:
             warnings.append("可靠参考不足，保留原补丁颜色")
         elif any(t["limited"] for t in regions):
@@ -407,7 +611,7 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
     check()
     choices = {}
 
-    def evaluate(key, title, out, weight):
+    def record(key, title, out):
         if not np.isfinite(out).all():
             raise ValueError("候选数值无效")
         out[~m] = base[~m]
@@ -415,7 +619,7 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
             out = base.copy()
         if not np.array_equal(out[~mask], base[~mask]):
             raise ValueError("候选越界")
-        metrics, heat = assess(base, src, out, m, ref, dist, None)
+        metrics, heat = sampling.evaluate(out)
         metrics["edge_residual"] = (
             round(
                 float(np.mean(np.abs(out[perimeter].astype(float) - src[perimeter]))), 3
@@ -425,25 +629,64 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
         )
         if edge_risk and (metrics["edge_residual"] or 0) > 5:
             metrics["review"] = True
-        choices[key] = dict(title=title, output=out, heat=heat, **metrics)
+            metrics["reasons"].append("边缘可能带回原色")
+        transition = {
+            "D": 0,
+            "H": 0,
+            "M": [s[3] for s in sides],
+            "F": [s[3] for s in sides],
+            "K": max(2, min(8, width)),
+            "R1": min(128, 1.5 * width),
+            "R2": min(128, 2 * width),
+        }.get(key.rstrip("+"), width)
+        if key.startswith("F"):
+            metrics["review"] = True
+            metrics["reasons"].append("墙面延展涉及材质判断，请人工确认")
+        choices[key] = dict(
+            title=title, output=out, heat=heat, transition=transition, **metrics
+        )
+
+    def evaluate(key, title, out, weight):
+        check()
+        progress(f"检查 {key} · {title}")
+        record(key, title, out)
         if (
-            key != "H"
+            not limited
+            and key != "H"
+            and not key.startswith("R")
             and not np.array_equal(base, src)
             and (opts.get("grainMatch") or opts.get("sharpMatch"))
         ):
-            alt, ratio = texture(base, out, ref, weight, opts, origin)
+            alt, _ratio = texture(base, out, sampling.texture_ref, weight, opts, origin)
             if not np.array_equal(alt, out):
-                metrics, heat = assess(base, src, alt, m, ref, dist, ratio)
-                choices[key + "+"] = dict(
-                    title=title + " · 质感", output=alt, heat=heat, **metrics
-                )
+                check()
+                record(key + "+", title + " · 质感", alt)
 
     def blend(a, weight):
         return encode(linear(base) + (linear(a) - linear(base)) * weight[..., None])
 
-    if width and mode == "smart" and edge_risk:
+    if not limited and width and mode == "smart" and edge_risk:
         evaluate("H", "不再羽化", src.copy(), m.astype(np.float32))
-    for key in MODES[mode]:
+    extended = 0
+    cache["manual"] = (base, src, m, dist, ref)
+    if manual and opts.get("surface") and not limited:
+        if "fill" not in cache:
+            cache["fill"] = surface_fill(src, m)
+        fill = cache["fill"]
+        if fill is not None:
+            filled, extended = fill
+            candidate, weights = manual_preview(*cache["manual"], opts, filled)
+            evaluate("F", "沿轮廓延展墙面", candidate, weights)
+            warnings.append("墙面延展按单一材质估计，请核对细节与轮廓")
+        else:
+            warnings.append("单一墙面证据不足或选区含孔洞，未延展")
+    if manual and not limited:
+        tuned, side_alpha = manual_preview(*cache["manual"], opts)
+        evaluate("M", "左右独立校色", tuned, side_alpha)
+    if not limited and mode == "smart" and edge_risk and width:
+        adaptive_alpha = adaptive(base, src, m, dist, width)
+        evaluate("K", "抑制边缘返色", blend(src, adaptive_alpha), adaptive_alpha)
+    for key in "A" if limited else MODES[mode]:
         check()
         if key == "D":
             if (
@@ -474,47 +717,73 @@ def compare(base, source, mask, opts, origin=(0, 0), excluded=None, check=lambda
         evaluate(key, TITLES[key], out, alpha)
     if not choices:
         raise ValueError("无法生成此候选，请改用向内羽化")
+    if opts.get("grainMatch") and not any(k.endswith("+") for k in choices):
+        warnings.append("无可信的同材质纹理差异，未额外添加颗粒")
 
-    def rank():
-        valid = [k for k, v in choices.items() if not v["review"]]
-        return min(valid, key=lambda k: choices[k]["score"]) if valid else None
-
-    best = rank()
+    best = seams.score_all(choices)
+    retries = []
     if "H" in choices and aligned:
-        # Evidence for alignment, not a declaration of visual success.
         warnings.append("参考区已对齐，可先核对 H 的边缘。")
         best = None
-    if (
-        best
-        and mode == "smart"
-        and width
-        and best in ("A", "B", "E")
-        and choices[best]["score"] > 1
-    ):
-        check()
-        wider = feather(m, min(128, width * 1.5))
-        evaluate(
-            "R",
-            "加宽过渡",
-            blend({"A": src, "B": color, "E": luma}[best], wider),
-            wider,
-        )
-        if (
-            choices["R"]["review"]
-            or choices["R"]["score"] >= choices[best]["score"] * 0.95
-        ):
-            warnings.append("增宽改善不足，保留原候选")
-        else:
-            best = "R"
+    elif not limited and mode == "smart" and width and not edge_risk:
+        viable = [
+            k
+            for k in ("A", "B", "E")
+            if choices[k]["score"] is not None and choices[k]["changed"]
+        ]
+        if viable:
+            first = min(viable, key=lambda k: choices[k]["score"])
+            prev = first
+            for n, scale in enumerate((1.5, 2.0), 1):
+                before = choices[prev]
+                if before["score"] < 0.5 or before["costs"].get("structure", 0) > 1:
+                    break
+                check()
+                pixels = min(128, width * scale)
+                weight = feather(m, pixels)
+                key = "R" + str(n)
+                evaluate(
+                    key,
+                    f"过渡 {pixels:g} px",
+                    blend({"A": src, "B": color, "E": luma}[first], weight),
+                    weight,
+                )
+                seams.score_all(choices)
+                item = choices[key]
+                improved = (
+                    item["score"] is not None
+                    and not item["review"]
+                    and item["score"] < before["score"] * 0.95
+                    and item["costs"].get("structure", 0)
+                    <= before["costs"].get("structure", 0)
+                )
+                retries.append(
+                    {"key": key, "source": prev, "width": pixels, "improved": improved}
+                )
+                if not improved:
+                    item["review"] = True
+                    item["reasons"].append("调整改善不足或仍有缺陷，保留原候选")
+                    break
+                prev = key
+            best = seams.score_all(choices)
+    if manual:
+        best = None
+    check()
     return (
         choices,
         {
             "algorithm": VERSION,
+            "retries": retries,
+            "weights": seams.WEIGHTS,
+            "texture_samples": int(sampling.texture_ref.sum()),
+            "manual": manual and not limited,
+            "surface_pixels": extended,
             "edge_risk": edge_risk,
             "aligned_reference": aligned,
             "options": opts,
             "width": width,
             "registration": reg,
+            "registration_cached": reuse,
             "regions": regions[:25],
             "warnings": warnings,
             "best": best,

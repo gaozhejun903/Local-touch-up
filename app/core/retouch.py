@@ -8,10 +8,11 @@ import threading
 import uuid
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
-from . import config, fusion, guard, imaging, policy
+from . import config, fusion, guard, imaging, placement, policy, providers
 from .workspace import safe
 
 
@@ -115,6 +116,139 @@ class Retouch:
         os.startfile(self.ps_folder)
         return {"ok": True}
 
+    @safe
+    def adobe_status(self, job_id=None):
+        if job_id:
+            job = self._adobe_jobs.get(job_id)
+            return {"ok": True, "detail": job["status"] if job else ""}
+        from .adobe import Connector
+
+        with Connector(providers.cli_path()):
+            return {
+                "ok": True,
+                "detail": "Adobe 工具可用，生成权限以实际调用为准。未上传照片。",
+            }
+
+    @safe
+    def adobe_prepare(self, iid, spec, instruction):
+        if iid not in self.raw:
+            raise ValueError("仅支持原生 8 位 RGB 和正常方向")
+        if not instruction.strip():
+            raise ValueError("请填写 Adobe 修复指令")
+        if self._adobe_jobs:
+            raise ValueError("已有 Adobe 请求，请先结束当前任务")
+        mask = self._authorized(iid, spec)
+        x, y, r, b = fusion.context(mask, 128)
+        if (r - x) * (b - y) > 7500000:
+            raise ValueError("裁片超过 750 万像素，请缩小选区")
+        ps = self.prepare_ps(iid, spec, instruction)
+        if not ps["ok"]:
+            raise ValueError(ps["error"])
+        key = uuid.uuid4().hex
+        self._adobe_jobs[key] = {
+            "iid": iid,
+            "rev": self._revision(iid),
+            "event": threading.Event(),
+            "status": "等待发送",
+            "ps": ps,
+            "mask": mask,
+            "instruction": instruction,
+            "lock": threading.Lock(),
+        }
+        previous = None
+        if self._adobe_ready:
+            token, _, saved = self._adobe_ready
+            if (
+                token in self._patches
+                and self._patches[token][0] == iid
+                and saved["mask"] == ps["mask_sha256"]
+                and saved["instruction"] == instruction
+                and saved["revision"] == self._revision(iid)
+            ):
+                previous = saved["response"]
+        return {
+            "ok": True,
+            "job_id": key,
+            "size": ps["size"],
+            "pixels": int(mask.sum()),
+            "previous": previous,
+        }
+
+    @safe
+    def adobe_stop(self, key):
+        job = self._adobe_jobs.get(key)
+        if job:
+            job["event"].set()
+            if not job["lock"].locked():
+                self._adobe_jobs.pop(key, None)
+        return {"ok": True}
+
+    @safe
+    def adobe_run(self, key):
+        job = self._adobe_jobs.get(key)
+        if not job or not job["lock"].acquire(False):
+            raise ValueError("Adobe 请求已失效或正在运行")
+        try:
+            iid, ps = job["iid"], job["ps"]
+            box = ps["box"]
+
+            def verify():
+                if (
+                    job["event"].is_set()
+                    or job["rev"] != self._revision(iid)
+                    or self.ps_folder != ps["path"]
+                ):
+                    raise ValueError("Adobe 任务已取消或选区已变化，未应用结果")
+
+            verify()
+            data, req = providers.adobe_patch(
+                self.images[iid].crop(box),
+                crop(job["mask"], box),
+                job["instruction"],
+                job["event"],
+                lambda msg: job.update(status=msg),
+            )
+            verify()
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format != "PNG" or im.width * im.height > 20000000:
+                    raise ValueError("Adobe 返回格式或尺寸不受支持")
+            work = Path(ps["path"])
+            path = work / "adobe-return.png"
+            with path.open("xb") as f:
+                f.write(data)
+            reply = self._register_patch(iid, path)
+            verify()
+            info = {
+                "tool": "Adobe · image_instruct_edit",
+                "request_id": req,
+                "returned_sha256": guard.sha(data),
+                "untagged": not reply["tagged"],
+            }
+            (work / "adobe.json").write_text(
+                json.dumps(info, ensure_ascii=False), encoding="utf8"
+            )
+            result = {
+                "ok": True,
+                "token": reply["token"],
+                "tagged": reply["tagged"],
+                "size": reply["size"],
+                "path": str(path),
+            }
+            self._adobe_ready = (
+                reply["token"],
+                info,
+                {
+                    "response": result,
+                    "mask": ps["mask_sha256"],
+                    "revision": job["rev"],
+                    "instruction": job["instruction"],
+                },
+            )
+            return result
+        finally:
+            self._adobe_jobs.pop(key, None)
+            job["lock"].release()
+
     def _revision(self, iid):
         root = self.root_of[iid]
         layers = [
@@ -184,9 +318,15 @@ class Retouch:
                         raise ValueError("选区或版本已变化，请重新准备 Photoshop 素材")
                     if rec["format"] != "PNG" or rec["orientation"] != 1:
                         raise ValueError("请导回原方向、未压缩的 RGB PNG")
-                    if img.size != (box[2] - box[0], box[3] - box[1]):
-                        raise ValueError("返回图尺寸与 Photoshop 参考裁片不符")
-                    transform.update(tool="Photoshop 文件回贴", exchange=manifest)
+                    cloud = self._adobe_ready and self._adobe_ready[0] == local["token"]
+                    img, grid = placement.place(
+                        base.crop(box), img, crop(mask, box), cloud=bool(cloud)
+                    )
+                    transform.update(
+                        tool="Photoshop 文件回贴", exchange=manifest, placement=grid
+                    )
+                    if cloud:
+                        transform.update(self._adobe_ready[1])
                     source = source_record(img, box)
                 elif (
                     img.size == base.size
@@ -241,6 +381,7 @@ class Retouch:
             "mode": mode,
             "transform": transform,
             "cancel": threading.Event(),
+            "lock": threading.Lock(),
         }
         uid = uuid.uuid4().hex
         self.fusions[uid] = task
@@ -254,16 +395,30 @@ class Retouch:
         }
 
     @safe
+    def fusion_status(self, uid):
+        t = self.fusions.get(uid)
+        return {"ok": True, "detail": t.get("progress", "") if t else ""}
+
+    @safe
     def fusion_preview(self, uid, options):
         task = self.fusions[uid]
 
+        with task["lock"]:
+            ticket = uuid.uuid4().hex if "preview_id" in task else task["revision"]
+            task["preview_id"] = ticket
+            task.pop("choices", None)
+            cache = dict(task.get("cache", {}))
+
         def check():
-            if task["cancel"].is_set():
-                raise ValueError("已取消预览")
+            if task["cancel"].is_set() or task["preview_id"] != ticket:
+                raise ValueError("已取消或替换预览")
+
+        def progress(stage):
+            check()
+            task["progress"] = stage
 
         check()
         box = task["source"]["box"]
-        task.pop("choices", None)
         choices, report, ref = fusion.compare(
             task["base"],
             task["material"],
@@ -272,14 +427,46 @@ class Retouch:
             box[:2],
             task["excluded"],
             check,
+            cache,
+            progress,
         )
         check()
-        task.update(choices=choices, report=report, ref=ref)
+        grid = task["transform"].get("placement", {})
+        if grid.get("note"):
+            report["warnings"].insert(0, grid["note"])
+        if task["transform"].get("untagged"):
+            report["warnings"].append("Adobe 未附 ICC，补丁按已确认的 sRGB 解释")
+        with task["lock"]:
+            check()
+            task.update(choices=choices, report=report, ref=ref, cache=cache)
         return {
             "ok": True,
+            "revision": ticket,
             "report": report,
             "choices": {k: metrics(v) for k, v in choices.items()},
         }
+
+    @safe
+    def fusion_sample(self, uid, revision, options):
+        t = self.fusions[uid]
+        with t["lock"]:
+            if t.get("preview_id") != revision or not t.get("choices"):
+                raise ValueError("预览已替换")
+            current = t["cache"]
+            inputs = current["manual"]
+        if fusion._memory_limit(t["cut"].size, "smart"):
+            raise ValueError("内存紧张，请使用完整试算")
+        fill = None
+        if options.get("surface"):
+            if "fill" not in current:
+                current["fill"] = fusion.surface_fill(inputs[1], inputs[2])
+            fill = current["fill"]
+            if fill is None:
+                raise ValueError("无法可靠判断墙面，请关闭延展")
+        frame, _ = fusion.manual_preview(*inputs, options, fill[0] if fill else None)
+        if t["cancel"].is_set() or t.get("preview_id") != revision:
+            raise ValueError("预览已替换")
+        return {"ok": True, "preview": picture(frame), "variant": "F" if fill else "M"}
 
     @safe
     def fusion_view(self, uid, key, kind):
@@ -290,6 +477,19 @@ class Retouch:
             out[t["cut"]] = [35, 132, 245]
             if t["excluded"] is not None:
                 out[t["excluded"]] = [242, 162, 82]
+        elif kind in ("overlay", "edges"):
+            candidate = t["choices"][key]["output"]
+            out = cv2.addWeighted(t["base"], 0.5, candidate, 0.5, 0)
+            if kind == "edges":
+                out //= 3
+                for channel, frame in ((0, t["base"]), (1, candidate), (2, candidate)):
+                    lines = cv2.Canny(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY), 45, 100)
+                    out[..., channel] = np.maximum(out[..., channel], lines)
+        elif kind == "recommended":
+            best = t["report"]["best"]
+            if not best:
+                raise ValueError("无可自动推荐的候选")
+            out = t["choices"][best]["output"]
         elif kind in ("base", "material"):
             out = t[kind]
         else:
@@ -305,15 +505,19 @@ class Retouch:
 
     @safe
     def fusion_apply(self, uid, key, revision):
-        t = self.fusions.pop(uid)
+        t = self.fusions[uid]
         iid = t["iid"]
-        if (
-            t["cancel"].is_set()
-            or self._revision(iid) != revision
-            or t["revision"] != revision
-        ):
-            raise ValueError("底图或选区已变化，请重新预览")
-        v = t["choices"][key]
+        with t["lock"]:
+            if (
+                t["cancel"].is_set()
+                or self._revision(iid) != t["revision"]
+                or t.get("preview_id") != revision
+                or key not in t.get("choices", {})
+            ):
+                raise ValueError("底图、参数或选区已变化，请重新预览")
+            v = t["choices"][key]
+            self.fusions.pop(uid)
+            t["cancel"].set()
         if not v["changed"]:
             raise ValueError("候选没有实际变化，请保留原图")
         box = t["source"]["box"]
@@ -334,9 +538,7 @@ class Retouch:
             source_sha256=t["source"]["sha256"],
             box=box,
             visual="待人工复核",
-            actual_width=0
-            if key in ("H", "D")
-            else t["report"]["width"] * (1.5 if key.startswith("R") else 1),
+            actual_width=v["transition"],
         )
         transform = dict(t["transform"], fusion=info)
         synth = {

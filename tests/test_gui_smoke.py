@@ -16,6 +16,9 @@ if str(ROOT) not in sys.path:
 
 os.environ["LOCALRETOUCH_HOME"] = tempfile.mkdtemp(prefix="lr_gui_smoke_")
 
+if os.getenv("LOCALRETOUCH_NO_GPU")=="1":
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]="--disable-gpu"
+
 import webview  # noqa: E402
 
 from app.core.bridge import Api  # noqa: E402
@@ -74,7 +77,7 @@ def main() -> int:
         width=1200,
         height=780,
         min_size=(1120, 720),
-        background_color="#0A0B0D",
+        background_color="#F6F8FC",
     )
     webview.start(run, window, gui="edgechromium")
     out = ROOT / "build" / "gui_smoke.json"

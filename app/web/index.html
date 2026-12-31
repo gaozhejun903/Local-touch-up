@@ -196,11 +196,17 @@
         <label class="field-label" for="route">补丁来源</label>
         <select class="field" id="route">
           <option value="codex">Codex · 生成局部补丁</option>
+          <option value="cloud">Adobe · 云端生成式编辑</option>
           <option value="adobe">Adobe Photoshop · 裁片往返</option>
           <option value="file">本地文件 · 导入补丁</option>
         </select>
+        <div id="cloudPanel" hidden>
+          <p class="hint">通过 Codex 连接 Adobe 云端工具。发送参考裁片与指令，按本地蒙版合成。可能消耗生成额度。</p>
+          <button id="cloudTest" type="button" class="btn ghost small">检测连接</button>
+          <p id="cloudInfo" role="status" class="hint"></p>
+        </div>
         <div id="psPanel" hidden>
-          <p class="hint">先导出参考裁片和蒙版，在 Adobe 中处理后导回等尺寸 PNG。应用不会自动上传。</p>
+          <p class="hint">先导出参考裁片和蒙版，在 Adobe 中处理后导回原尺寸 PNG。允许最多 8 px 的边缘偏差，必须覆盖选区。应用不会自动上传。</p>
           <button class="btn ghost full" id="sendPS">准备 Photoshop 素材</button>
           <p id="psPath" class="hint"></p><button class="btn ghost small" id="revealPS" hidden>打开素材文件夹</button>
         </div>

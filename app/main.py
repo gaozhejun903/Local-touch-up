@@ -127,6 +127,20 @@ def main() -> int:
             ctypes.windll.user32.MessageBoxW(None, f"运行目录不可写：{root}，{exc}", APP_TITLE, 16)
         return 1
 
+    if "--check-adobe" in argv:
+        from app.core.bridge import Api
+        idx = argv.index("--check-adobe")
+        if idx + 1 >= len(argv):
+            return 2
+        try:
+            # Connection discovery only. No document upload, no generation.
+            with open(argv[idx + 1], "x", encoding="utf-8") as stream:
+                report = Api().adobe_status()
+                json.dump(report, stream, ensure_ascii=False, indent=2)
+            return 0 if report["ok"] else 1
+        except OSError:
+            return 2
+
     if "--selftest" in argv:
         idx = argv.index("--selftest")
         out = argv[idx + 1] if idx + 1 < len(argv) and not argv[idx + 1].startswith("-") else os.path.join(tempfile.gettempdir(), "localretouch_selftest.json")
