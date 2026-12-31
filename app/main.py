@@ -32,6 +32,7 @@ def web_dir() -> str:
 
 def run_selftest(out_path: str) -> int:
     """不启动窗口，验证核心链路：导入、分析、生成、导出。"""
+    started = time.monotonic()
     report: dict = {"ok": False, "version": APP_VERSION, "steps": [], "errors": []}
     try:
         from app.core.bridge import Api
@@ -43,6 +44,7 @@ def run_selftest(out_path: str) -> int:
             api = Api(config_dir=tmp)
             # 自检不联网：注入离线桩提供方，验证导入、分析、生成、导出整条链路
             api.provider_factory = lambda cfg: DemoProvider()
+            report["film"] = api.film_status()
             boot = api.bootstrap()
             report["steps"].append({"step": "bootstrap", "ok": bool(boot.get("ok"))})
             if not boot.get("ok"):
@@ -99,7 +101,7 @@ def run_selftest(out_path: str) -> int:
     except Exception as exc:  # noqa: BLE001
         report["errors"].append(f"{exc}")
         report["trace"] = traceback.format_exc()
-    report["elapsed_ms"] = int(time.time() * 1000)
+    report["elapsed_ms"] = int((time.monotonic()-started) * 1000)
 
     try:
         with open(out_path, "w", encoding="utf-8") as fh:
@@ -111,6 +113,19 @@ def run_selftest(out_path: str) -> int:
 
 def main() -> int:
     argv = sys.argv[1:]
+    from app.core.config import get_config_dir
+    root = get_config_dir()
+    try:
+        for folder in ("tmp","models","exports"):
+            (root/folder).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=root/"tmp"):
+            pass
+        tempfile.tempdir = os.environ["TMP"] = os.environ["TEMP"] = str(root/"tmp")
+    except OSError as exc:
+        if os.name=="nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f"运行目录不可写：{root}，{exc}", APP_TITLE, 16)
+        return 1
 
     if "--selftest" in argv:
         idx = argv.index("--selftest")

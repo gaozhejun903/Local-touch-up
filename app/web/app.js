@@ -58,7 +58,7 @@
       'btnUndo', 'btnRedo', 'btnPeek', 'zoomHud', 'btnZoomOut', 'zoomPct', 'btnZoomIn', 'btnFit',
       'layersBlock', 'layersList',
     ].forEach((id) => { el[id] = document.getElementById(id); });
-    el.ctx = el.maskCanvas.getContext('2d');
+    el.ctx = el.maskCanvas.getContext('2d',{willReadFrequently:true});
     el.toolBtns = $$('.tool-btn[data-tool]');
   }
 
@@ -389,7 +389,11 @@
     el.imageHolder.classList.toggle('tool-erase', S.tool === 'erase');
   }
 
+  let studio;
   function setState(st) {
+    document.getElementById('nativeView').hidden=!S.image;
+    if(st==='describe'||st==='empty') studio?.clearPatch();
+    if(st==='confirm' && S.api?.confirm_limit) S.api.confirm_limit(S.baseId,S.hintBox);
     if (S.peeking) {
       S.peeking = false;
       document.body.classList.remove('peeking');
@@ -433,7 +437,7 @@
     if (isResult) {
       const r = S.result;
       el.resultNote.textContent = r.note || '只重画了蒙版区域，其余像素保持原样。';
-      const modes = { masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
+      const modes = { local_patch:'本地补丁', film_engine:'胶片模拟', denoise:'降噪与锐化', masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
       el.resultMode.textContent = modes[r.mode_used] || r.mode_used || '';
       el.resultElapsed.textContent = (r.elapsed_ms != null ? r.elapsed_ms + ' ms' : '');
     }
@@ -601,7 +605,7 @@
     if (!w || !h) return;
     const ctx = el.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
+    ctx.clearRect(0, 0, Math.ceil(w)+1, Math.ceil(h)+1);
 
     const showMask = S.state === 'confirm' || S.state === 'generating';
     const showHint = S.state === 'describe' || S.state === 'analyzing';
@@ -615,6 +619,7 @@
       if (S.maskSpec.bbox) fillBox(ctx, S.maskSpec.bbox, w, h, 'rgba(10,132,255,0.36)');
       const strokes = S.activeStroke ? S.maskSpec.strokes.concat([S.activeStroke]) : S.maskSpec.strokes;
       strokes.forEach((st) => drawStroke(ctx, st, w, h));
+      studio?.draw(ctx,w,h);
       if (S.maskSpec.bbox) strokeBox(ctx, S.maskSpec.bbox, w, h, 'rgba(255,255,255,0.95)', 1.5);
     }
 
@@ -669,6 +674,12 @@
     if (S.state !== 'describe' && S.state !== 'confirm') return;
     const tool = S.state === 'describe' ? 'rect' : S.tool;
     const pt = normPoint(e);
+    if (tool === 'polygon') {
+      commitUndo();
+      (S.maskSpec.polygon ||= []).push([Math.round(pt[0]*S.image.width),Math.round(pt[1]*S.image.height)]);
+      redrawMask();
+      return;
+    }
     if (tool === 'rect') {
       S.dragStart = pt;
       S.dragRect = null;
@@ -723,6 +734,8 @@
           el.hintChip.hidden = false;
         } else if (S.state === 'confirm') {
           commitUndo();
+          delete S.maskSpec.binary;
+          delete S.maskSpec.polygon;
           S.maskSpec.bbox = r;
           S.maskSpec.strokes = [];
           if (S.analysis) S.analysis.bbox = r.slice();
@@ -970,7 +983,8 @@
       regen.type = 'button';
       regen.className = 'layer-regen';
       regen.textContent = '重生成';
-      regen.disabled = locked;
+      regen.disabled = locked || item.mode_used === 'local_patch';
+      if(item.mode_used === 'local_patch') regen.title='本地补丁请重新导入，以免调用在线服务';
       regen.setAttribute('aria-label', '重生成 ' + (item.label || item.id));
       regen.addEventListener('click', (ev) => { ev.stopPropagation(); onRegenerateEdit(item.id); });
       const del = document.createElement('button');
@@ -1210,6 +1224,7 @@
   }
 
   function applyImage(img) {
+    if(img.warning) toast(img.warning,'warn');
     S.image = { id: img.id, name: img.name, width: img.width, height: img.height, preview: img.preview, color_profile: img.color_profile || '', has_icc: !!img.has_icc };
     S.baseId = img.id;
     S.history = [];
@@ -1340,12 +1355,13 @@
   async function onGenerate() {
     if (S.busy) return;
     if (!S.baseId) return;
-    if (!S.config || !S.config.has_key) {
-      toast('请先在设置中填写中转站地址与 API Key', 'error');
+    const patch = studio.patchOptions();
+    if (!patch && (!S.config || !S.config.has_key)) {
+      toast('请先配置图像服务，或选择本地补丁', 'error');
       openSettings();
       return;
     }
-    if (!S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
+    if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
       return;
     }
@@ -1355,9 +1371,9 @@
     S.busy = true;
     setState('generating');
     try {
+      if (!S.mock) await S.api.confirm_limit(S.baseId,S.hintBox);
       const r = await S.api.generate(S.baseId, description, instruction, {
-        bbox: S.maskSpec.bbox,
-        strokes: S.maskSpec.strokes,
+        ...S.maskSpec, patch, limit:S.hintBox,
         feather: Number(el.featherRange.value),
       }, S.colorMatch, S.poisson);
       if (!r || !r.ok) {
@@ -1407,7 +1423,8 @@
       let level = 'ok';
       if (v) {
         if (v.passed) {
-          msg += ' · 原图保护校验通过：选区外差异像素 0，最大绝对差 0' + (v.icc_identical ? '，ICC 一致' : '');
+          msg += (v.scope && v.scope !== 'local' ? ' · 全图版本复读通过' : ' · 原图保护校验通过：选区外差异像素 0，最大绝对差 0') + (v.icc_identical ? '，ICC 一致' : '');
+          if(r.audit) msg += ' · 验收记录见同名 .audit 目录';
         } else {
           const why = (v.reasons && v.reasons.length) ? v.reasons.join('；') : '存在未保留项';
           if (v.lossless_master === false) {
@@ -1607,6 +1624,7 @@
     el.btnFetchModels.addEventListener('click', onFetchModels);
     el.settingsModal.addEventListener('mousedown', (e) => { if (e.target === el.settingsModal) closeSettings(); });
     document.addEventListener('keydown', (e) => {
+      if (document.querySelector('#workbench[open]')) return;
       if (!el.settingsModal.hidden) {
         if (e.key === 'Escape') closeSettings();
         return;
@@ -1743,8 +1761,10 @@
     });
     el.btnClearMask.addEventListener('click', () => {
       if (S.busy) return;
-      if (!S.maskSpec.bbox && !(S.maskSpec.strokes && S.maskSpec.strokes.length) && !S.activeStroke) return;
+      if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && !(S.maskSpec.strokes && S.maskSpec.strokes.length) && !S.activeStroke) return;
       commitUndo();
+      delete S.maskSpec.binary;
+      delete S.maskSpec.polygon;
       S.maskSpec.bbox = null;
       S.maskSpec.strokes = [];
       S.activeStroke = null;
@@ -1884,6 +1904,7 @@
       else { dead = true; api = DeadBridge; }
     }
     S.api = api;
+    studio=window.setupStudio({S,el,toast,setState,commitUndo,applyImage,pushHistory,refreshEdits,redrawMask,onExport});
 
     let boot = null;
     try { boot = await api.bootstrap(); } catch (e) { boot = { ok: false, error: String(e) }; }
@@ -1901,6 +1922,7 @@
     if (forceMock) {
       await previewState(params);
       applyPreviewParams(params);
+      if (['film_ready','film_unavailable'].includes(params.get('state'))) await studio.openFilm(params.get('state')==='film_unavailable');
       if (params.get('settings') === '1') openSettings();
     } else {
       setState('empty');

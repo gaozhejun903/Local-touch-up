@@ -51,54 +51,22 @@ def build(dry: bool = False) -> int:
     if not os.path.isfile(os.path.join(WEB_DIR, "index.html")):
         print("[build] 缺少 app/web/index.html，先完成前端页面")
         return 2
-    make_icon()
-
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        "--windowed",
-        "--onedir",
-        "--name",
-        "LocalRetouch",
-        "--paths",
-        ROOT,
-        "--add-data",
-        f"{WEB_DIR};app/web",
-        "--collect-all",
-        "webview",
-        "--collect-all",
-        "clr_loader",
-        "--collect-all",
-        "pythonnet",
-        "--hidden-import",
-        "webview.platforms.edgechromium",
-        "--exclude-module",
-        "PyQt5",
-        "--exclude-module",
-        "PyQt6",
-        "--exclude-module",
-        "PySide6",
-        "--exclude-module",
-        "PySide2",
-        "--exclude-module",
-        "tkinter",
-        "--exclude-module",
-        "tornado",
-        "--exclude-module",
-        "bcrypt",
-        "--exclude-module",
-        "cryptography",
-        "--icon",
-        ICON_PATH,
-        os.path.join(ROOT, "run_app.py"),
-    ]
-    print("[build] " + " ".join(cmd))
+    if not os.path.isfile(ICON_PATH):
+        make_icon()
+    command = [sys.executable, "scripts/fetch_film_engine.py"]
+    args = ["--noconfirm", "--clean", "LocalRetouch.spec"]
     if dry:
+        print("PyInstaller", *args)
         return 0
-    return subprocess.call(cmd, cwd=ROOT)
+    if subprocess.call(command + ["--check"], cwd=ROOT):
+        subprocess.check_call(command, cwd=ROOT)
+    # 部分 Windows 安装把主程序重命名为 python313.exe。
+    if not os.path.isfile(getattr(sys, "_base_executable", sys.executable)):
+        sys._base_executable = sys.executable
+    from PyInstaller.__main__ import run
+    os.chdir(ROOT)
+    run(args)
+    return 0
 
 
 if __name__ == "__main__":

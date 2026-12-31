@@ -326,6 +326,15 @@ flowchart LR
 4. 是否需要在首次调用前 `warm_up`（宿主协议未暴露 `spk_warm_up`，首版忽略；若首张预览明显偏慢可在 M0 记录）。
 5. `grain_active=false` 与 `halation_active=false` 是否足以保证同参数多次渲染逐字节一致（用于 9.3 的确定性断言；若仍有其他随机项，改测均值误差阈值并记录）。
 
+### 11.1 Windows 实测记录
+
+使用固定版 Windows x64 宿主、协议 1 和 NVIDIA GeForce RTX 5070 Laptop GPU。以下时间仅供本机复测参考。
+
+- 宿主提供 `preview_long_edge`，默认 1600，可设 800–8192。用 1600 × 1067 的 sample.jpg 按顺序请求 live、preview、full，三次都返回 1600 × 1067 RGBA8，单次 render 分别耗时 1312、161、157 ms。首次调用包含冷启动开销，未调用 warm_up。另用 5314 × 3017 样片验证 full 保留原尺寸。
+- `exposure_compensation_ev` 支持 −8 至 +8，应用限制在 −2 至 +2。布尔字段为 `grain_active` 和 `halation_active`。手动补偿时关闭 `auto_exposure`。
+- 按 `stage` 区分 filming 121 项、printing 9 项。关闭颗粒与光晕后，同一会话两次 full 输出逐字节相同。
+- [实现记录与回归方法](../docs/implementation_status.md) 列出真实渲染、离线模拟和人工复核的范围。
+
 ## 附录 A　宿主协议握手与渲染示例
 
 ~~~text

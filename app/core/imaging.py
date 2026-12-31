@@ -254,7 +254,12 @@ def save_image_with_color(
                 exif = Image.Exif()
                 exif.load(exif_bytes)
                 exif[_EXIF_ORIENTATION] = 1
-                exif[_EXIF_COLOR_SPACE] = 1
+                cs = 1 if _is_srgb_description(_profile_description(icc)) else 65535
+                exif[_EXIF_COLOR_SPACE] = cs
+                if 34665 in exif:
+                    sub = exif.get_ifd(34665)
+                    sub[_EXIF_COLOR_SPACE] = cs
+                    exif[34665] = sub
                 params["exif"] = exif.tobytes()
             except Exception:  # noqa: BLE001
                 pass
@@ -390,9 +395,22 @@ def rasterize_mask(size: tuple[int, int], mask_spec: Optional[dict]) -> np.ndarr
     canvas = Image.new("L", (width, height), 0)
     draw = ImageDraw.Draw(canvas)
     spec = mask_spec if isinstance(mask_spec, dict) else {}
+    from . import guard
+    if spec.get("mask_png"):
+        data = spec["mask_png"]
+        if guard.sha(data) != spec.get("mask_sha256"):
+            raise ValueError("冻结蒙版校验失败")
+        return guard.read_mask(data, size)
+    if spec.get("binary"):
+        raw = base64.b64decode(spec["binary"].split(",")[-1], validate=True)
+        canvas = Image.fromarray(guard.read_mask(raw, size).astype(np.uint8)*255)
+        draw = ImageDraw.Draw(canvas)
+    if spec.get("polygon"):
+        canvas = Image.fromarray(guard.polygon(size, spec["polygon"]).astype(np.uint8)*255)
+        draw = ImageDraw.Draw(canvas)
 
     bbox = normalize_bbox(spec.get("bbox"))
-    if bbox is not None:
+    if bbox is not None and not (spec.get("polygon") or spec.get("binary")):
         px0 = int(round(bbox[0] * width))
         py0 = int(round(bbox[1] * height))
         px1 = int(round(bbox[2] * width))
@@ -442,7 +460,15 @@ def rasterize_mask(size: tuple[int, int], mask_spec: Optional[dict]) -> np.ndarr
                 draw.ellipse([bx - radius, by - radius, bx + radius, by + radius], fill=fill)
 
     arr = np.asarray(canvas, dtype=np.uint8)
-    return arr > 127
+    mask = arr > 127
+    if spec.get("limit") is not None:
+        limit = normalize_bbox(spec["limit"])
+        if not limit:
+            raise ValueError("无效的授权框")
+        mask &= rasterize_mask(size, {"bbox": limit})
+    if spec.get("protect"):
+        mask &= ~rasterize_mask(size, spec["protect"])
+    return mask
 
 
 def mask_bounds_normalized(mask: np.ndarray) -> Optional[list[float]]:
@@ -709,6 +735,8 @@ def compute_patch(
     gen_float = gen_np.astype(np.float64)
     if color_match:
         gen_float = harmonize_colors(gen_float, orig_float, mask_crop)
+    if feather == 0:
+        return dict(bbox=bbox, rgb=gen_float.astype(np.float32), alpha=mask_crop.astype(np.float32))
     sigma = max(1.0, float(feather) * float(min(W, H)))
     mask_f = mask_crop.astype(np.float64)
     blurred = cv2.GaussianBlur(mask_f, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REFLECT)

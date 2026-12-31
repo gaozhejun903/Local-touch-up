@@ -12,6 +12,11 @@ venv/
 # Build & packaging outputs
 build/
 dist/
+.venv313/
+runtime/
+vendor/spektralab/
+*.lrproj
+*.audit/
 *.spec.bak
 
 # Logs & OS / IDE files

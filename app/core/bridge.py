@@ -6,6 +6,11 @@
 from __future__ import annotations
 
 import math
+import io
+import base64
+from . import guard, film
+from .optimizer import Photo
+from .workspace import Workspace
 import os
 import time
 from pathlib import Path
@@ -25,6 +30,7 @@ VERSION = "0.1.0"
 _NOTE_BY_MODE = {
     "masked_edit": "已调用中转站图像编辑接口",
     "prompt_only_fallback": "该接口不支持蒙版，已退化为纯提示词编辑",
+    "local_patch": "已写入本地补丁，未上传照片",
     "demo_local": "本地修补（未调用模型）",
     "recomposite": "已按启用的修复图层重新合成",
 }
@@ -89,11 +95,17 @@ def _fmt_extension(fmt: str) -> tuple[str, str]:
     raise ValueError(f"不支持的导出格式：{fmt}")
 
 
-class Api:
-    """pywebview JS API 实现。config_dir 为空时按环境变量 / APPDATA 解析。"""
+class Api(Workspace, Photo, film.FilmAPI):
+    """pywebview JS API 实现。config_dir 为空时按环境变量或 D 盘运行目录解析。"""
 
     def __init__(self, config_dir: Optional[str] = None) -> None:
         self.config_dir = config_dir
+        self.sources = {}
+        self.global_masks = {}
+        self.limits = {}
+        self.jobs = {}
+        self.film_counter = 0
+        self.film = film
         self.images: dict[str, Image.Image] = {}
         self.meta: dict[str, dict] = {}
         self.counter = 0
@@ -126,6 +138,7 @@ class Api:
             "width": img.size[0],
             "height": img.size[1],
             "preview": imaging.to_preview_data_url(img),
+            "warning": color.get("raw_note") or color.get("note", ""),
             "color_profile": color.get("display_name") or "sRGB",
             "has_icc": bool(color.get("icc")),
             "locked": bool(meta.get("locked", False)),
@@ -153,6 +166,11 @@ class Api:
             self.root_of.setdefault(image_id, image_id)
             self.latest_by_root.setdefault(image_id, image_id)
         self.meta[image_id] = record
+        if record.get("parent_id") is None and "color" not in record:
+            buf = guard.png(img)
+            with Image.open(io.BytesIO(buf)) as im:
+                self.sources[image_id] = dict(data=buf, record=guard.describe(im, buf))
+            self._register_origin(image_id, img, np.array(img))
         return image_id
 
     def _load_config(self) -> dict:
@@ -165,6 +183,7 @@ class Api:
             and raw.dtype == np.uint8
             and raw.shape == (img.size[1], img.size[0], 3)
         ):
+            raw.flags.writeable = False
             self.raw[image_id] = raw
         self.root_of[image_id] = image_id
         self.write_masks[image_id] = np.zeros((img.size[1], img.size[0]), dtype=bool)
@@ -287,11 +306,7 @@ class Api:
             path = self._extract_dialog_path(result)
             if not path:
                 return {"ok": False, "canceled": True}
-            img, color = imaging.load_image_with_color(path)
-            raw = color.pop("_raw_pixels", None)
-            image_id = self._store_image(img, os.path.basename(path), {"parent_id": None, "label": "原图", "color": color})
-            self._register_origin(image_id, img, raw)
-            return {"ok": True, "image": self._image_info(image_id)}
+            return self.load_image_path(path)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
 
@@ -316,10 +331,23 @@ class Api:
             p = Path(path)
             if not p.is_file():
                 return {"ok": False, "error": "找不到指定的图片文件"}
-            img, color = imaging.load_image_with_color(str(p))
+            data = p.read_bytes()
+            return self._load_bytes(data, p.name, str(p.resolve()))
+        except Exception as exc:
+            return {"ok": False, "error": _clean_error(exc)}
+
+    def _load_bytes(self, data, name, path=None):
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                record = guard.describe(im, data)
+                img, color = imaging._prepare_rgb_with_color(im)
+            if record["bits"] != 8 or record["frames"] != 1 or record["alpha"] or record["hdr_or_aux"]:
+                color.update(_raw_pixels=None, raw_exact=False,
+                             raw_note="位深、透明度、多帧或 HDR 辅助信息无法完整保留，仅支持预览或未验收副本")
             raw = color.pop("_raw_pixels", None)
-            image_id = self._store_image(img, p.name, {"parent_id": None, "label": "原图", "color": color})
+            image_id = self._store_image(img, Path(name).name, {"parent_id": None, "label": "原图", "color": color})
             self._register_origin(image_id, img, raw)
+            self.sources[image_id] = dict(path=path, record=record, data=None if path else data)
             return {"ok": True, "image": self._image_info(image_id)}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
@@ -329,16 +357,18 @@ class Api:
         try:
             if not isinstance(data_url, str) or not data_url.strip():
                 return {"ok": False, "error": "图片数据为空"}
-            img, color = imaging.image_from_data_url_with_color(data_url)
-            raw = color.pop("_raw_pixels", None)
-            display_name = (str(name).strip() if name else "") or f"拖入图片_{self.counter + 1}.png"
-            image_id = self._store_image(img, display_name, {"parent_id": None, "label": "原图", "color": color})
-            self._register_origin(image_id, img, raw)
-            return {"ok": True, "image": self._image_info(image_id)}
+            data = base64.b64decode(data_url.split(",")[-1], validate=True)
+            return self._load_bytes(data, name or f"拖入图片_{self.counter + 1}.png")
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
 
     # -- 分析与生成 --------------------------------------------------------
+
+    def confirm_limit(self, image_id, hint=None):
+        if image_id not in self.images:
+            return {"ok":False,"error":"当前照片不存在"}
+        self.limits[image_id] = imaging.normalize_bbox(hint) if hint else None
+        return {"ok":True}
 
     def analyze_problem(self, image_id: str, description: str, hint_box: Any = None) -> dict:
         """把图片与问题描述交给提供方，返回 analysis 与实际运行模式。"""
@@ -354,6 +384,13 @@ class Api:
             cfg = self._load_config()
             provider = self._provider(cfg)
             analysis = provider.analyze(self.images[image_id], text, hint)
+            if hint:
+                a, b, c, d = analysis["bbox"]
+                clip = [max(a,hint[0]), max(b,hint[1]), min(c,hint[2]), min(d,hint[3])]
+                if clip[0] >= clip[2] or clip[1] >= clip[3]:
+                    raise ValueError("模型选区在授权框外，请重新指定")
+                analysis["bbox"] = clip
+            self.limits[image_id] = hint
             return {"ok": True, "analysis": analysis}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
@@ -395,6 +432,7 @@ class Api:
             edit_tiles = [tiles[0]]
         single_full = len(tiles) == 1
 
+        tile_info = []
         results: dict[int, Image.Image] = {}
         modes: list[str] = []
         for tile in edit_tiles:
@@ -411,6 +449,8 @@ class Api:
                         f"分块重绘第 {len(modes) + 1}/{len(edit_tiles)} 块失败：{_clean_error(exc)}"
                     ) from exc
                 raise
+            tile_info.append(dict(window=[wx0,wy0,wx1,wy1], sent_source=list(tile_pil.size),
+                                  returned=list(gen_tile.size),mode=tile_mode))
             results[tile["index"]] = gen_tile
             modes.append(tile_mode)
 
@@ -452,6 +492,7 @@ class Api:
             "crop_side": crop_side,
             "feather": feather_v,
             "crop_box": crop_box,
+            "transform": {"crop_box": list(crop_box), "tiles":tile_info},
         }
 
     @staticmethod
@@ -551,10 +592,7 @@ class Api:
 
     def _layer_mask(self, edit: dict, size: tuple[int, int]) -> np.ndarray:
         spec = edit.get("mask_spec")
-        try:
-            return imaging.rasterize_mask(size, spec if isinstance(spec, dict) else {})
-        except Exception:  # noqa: BLE001
-            return np.zeros((int(size[1]), int(size[0])), dtype=bool)
+        return imaging.rasterize_mask(size, spec if isinstance(spec, dict) else {})
 
     def _combined_enabled_mask(self, layers: list[dict], size: tuple[int, int]) -> np.ndarray:
         mask = np.zeros((int(size[1]), int(size[0])), dtype=bool)
@@ -567,6 +605,7 @@ class Api:
         result_img: Image.Image,
         root_id: str,
         combined_mask: np.ndarray,
+        layers=(),
     ) -> tuple[Optional[np.ndarray], bool, str]:
         root_color = self.meta.get(root_id, {}).get("color") or {}
         root_raw = self.raw.get(root_id)
@@ -589,6 +628,24 @@ class Api:
                 raw_preserved = True
         elif not raw_note:
             raw_note = "源图不是 8 位 RGB，或带 EXIF 方向旋转，未保留原生像素布局"
+        if new_raw is not None:
+            # 已在原 ICC 中完成处理的外部补丁直接写回，避开 sRGB 往返。
+            covered = None
+            if not any(e.get("native") is not None for e in layers):
+                layers = ()
+            for e in reversed(layers):
+                if e.get("native") is not None:
+                    region = self._layer_mask(e, result_img.size)
+                    if covered is not None:
+                        region &= ~covered
+                    x, y, r, b = e["bbox"]
+                    cut = region[y:b, x:r]
+                    new_raw[y:b, x:r][cut] = e["native"][cut]
+                if covered is None:
+                    covered = np.zeros_like(combined_mask)
+                covered |= self._layer_mask(e, result_img.size)
+            if not np.array_equal(new_raw[~combined_mask], root_raw[~combined_mask]):
+                raise ValueError("原生像素合成越界，已阻止保存")
         return new_raw, raw_preserved, raw_note
 
     def _store_recomposite(
@@ -608,7 +665,7 @@ class Api:
         )
         result_img = imaging.composite_edits(root_img, enabled)
         combined_mask = self._combined_enabled_mask(enabled, size)
-        new_raw, raw_preserved, _raw_note = self._build_version_raw(result_img, root_id, combined_mask)
+        new_raw, raw_preserved, _raw_note = self._build_version_raw(result_img, root_id, combined_mask, enabled)
         parent_meta = self.meta.get(parent_id, {}) or self.meta.get(root_id, {})
         root_meta = self.meta.get(root_id, {})
         parent_name = str(parent_meta.get("name") or f"{root_id}.png")
@@ -664,7 +721,13 @@ class Api:
                 return {"ok": False, "error": "蒙版为空，请先框选或涂抹要修改的区域"}
             context_img = self.images[image_id]
             width, height = context_img.size
+            mask = dict(mask)
+            if self.limits.get(image_id):
+                mask["limit"] = self.limits[image_id]
             mask_arr = imaging.rasterize_mask((width, height), mask)
+            auth = guard.frozen(mask_arr)
+            mask_arr.flags.writeable = False
+            local_patch = mask.get("patch")
             if not mask_arr.any():
                 return {"ok": False, "error": "蒙版为空，请先框选或涂抹要修改的区域"}
 
@@ -678,15 +741,11 @@ class Api:
                 feather = 0.012
             feather = max(0.0, min(0.2, feather))
 
-            synth = self._synthesize_patch(
-                context_img,
-                mask_arr,
-                description,
-                instruction,
-                feather,
-                color_match=bool(color_match),
-                poisson=bool(poisson),
-            )
+            if local_patch:
+                synth = self._local_patch(image_id, mask_arr, local_patch, feather, color_match, poisson)
+            else:
+                synth = self._synthesize_patch(context_img, mask_arr, description, instruction,
+                                               feather, color_match=bool(color_match), poisson=bool(poisson))
             patch = synth["patch"]
             mode_used = synth["mode_used"]
             tiles_used = int(synth["tiles"])
@@ -755,10 +814,10 @@ class Api:
                 "bbox": [int(v) for v in patch["bbox"]],
                 "rgb": patch["rgb"],
                 "alpha": patch["alpha"],
-                "mask_spec": _normalize_mask_spec(mask),
+                "mask_spec": {**_normalize_mask_spec(mask), **auth},
                 "feather": feather,
-                "color_match": bool(color_match),
-                "poisson": bool(poisson),
+                "color_match": bool(color_match and not synth.get("transform",{}).get("direct")),
+                "poisson": bool(poisson and not synth.get("transform",{}).get("direct")),
                 "description": str(description or ""),
                 "instruction": str(instruction or ""),
                 "mode_used": mode_used,
@@ -768,10 +827,13 @@ class Api:
                 "overlaps": overlaps,
             }
 
+            if synth.get("native") is not None:
+                layer["native"] = synth["native"]
+            layer["transform"] = synth.get("transform", {})
             combined_mask = mask_arr.copy()
             for layer_e in old_enabled:
                 combined_mask |= self._layer_mask(layer_e, (rw, rh))
-            new_raw, raw_preserved, raw_note = self._build_version_raw(result_img, root_id, combined_mask)
+            new_raw, raw_preserved, raw_note = self._build_version_raw(result_img, root_id, combined_mask, old_enabled + [layer])
             protection = {
                 "policy": policy.POLICY_DOC,
                 "policy_version": policy.POLICY_VERSION,
@@ -789,6 +851,9 @@ class Api:
             stem, ext = os.path.splitext(parent_name)
             new_name = f"{stem}_{label.replace(' ', '')}{ext or '.png'}"
             final_layers = sorted(old_enabled + [layer], key=lambda e: int(e.get("order", 0)))
+            if raw_preserved and image_id in self.raw and not imaging.diff_report(
+                    self.raw[image_id], new_raw, mask_arr)["passed"]:
+                raise ValueError("历史图层内容已变化，无法在当前选区内重建，请重新选择基准版本")
             new_id = self._store_image(
                 result_img,
                 new_name,
@@ -863,9 +928,13 @@ class Api:
                     "label": e.get("label", ""),
                     "enabled": (e["id"] in effective_ids) if effective_ids is not None else bool(e.get("enabled")),
                     "needs_review": bool(e.get("needs_review")),
+                    "transform": e.get("transform", {}),
+                    "mask_sha256": (e.get("mask_spec") or {}).get("mask_sha256"),
                     "bbox_px": [int(v) for v in e.get("bbox", [])],
                     "overlaps": [dict(ov) for ov in (e.get("overlaps") or [])],
                     "instruction": e.get("instruction", ""),
+                    "color_match": e.get("color_match"),
+                    "poisson": e.get("poisson"),
                     "feather": e.get("feather", 0.0),
                     "mode_used": e.get("mode_used"),
                 })
@@ -968,6 +1037,8 @@ class Api:
                 if bad:
                     return {"ok": False, "error": bad}
                 self._sync_enabled_to_version(base_image_id, root_id)
+            if layer.get("mode_used")=="local_patch":
+                raise ValueError("请重新导入本地补丁")
             size = root_img.size
             mask_spec = layer.get("mask_spec") if isinstance(layer.get("mask_spec"), dict) else {}
             mask_arr = imaging.rasterize_mask(size, mask_spec)
@@ -1022,6 +1093,8 @@ class Api:
                 edit_id, str(layer.get("label", "")), patch, others_enabled, size
             )
             staged = dict(layer)
+            staged.pop("native", None)
+            staged["transform"] = synth.get("transform", {})
             staged.update({
                 "bbox": [int(v) for v in patch["bbox"]],
                 "rgb": patch["rgb"],
@@ -1061,7 +1134,7 @@ class Api:
                 }
 
             combined_mask = self._combined_enabled_mask(enabled_layers, size)
-            new_raw, raw_preserved, raw_note = self._build_version_raw(result_img, root_id, combined_mask)
+            new_raw, raw_preserved, raw_note = self._build_version_raw(result_img, root_id, combined_mask, enabled_layers)
             protection = {
                 "policy": policy.POLICY_DOC,
                 "policy_version": policy.POLICY_VERSION,
@@ -1235,6 +1308,7 @@ class Api:
                 result = window.create_file_dialog(
                     save_type,
                     save_filename=default_name,
+                    directory=str(config_mod.get_config_dir(self.config_dir)/"exports"),
                     file_types=(f"图片文件 (*.{ext})", "所有文件 (*.*)"),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1243,13 +1317,7 @@ class Api:
             if not path:
                 return {"ok": False, "canceled": True}
             out_path = self._ensure_extension(path, ext)
-            saved = self._save_image(image_id, out_path, fmt, quality)
-            return {
-                "ok": True,
-                "path": saved,
-                "color_profile": self._export_profile(image_id),
-                "verification": self._verify_export(image_id, saved, fmt),
-            }
+            return guard.export(self, image_id, out_path, fmt, quality)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
 
@@ -1260,13 +1328,7 @@ class Api:
                 return {"ok": False, "error": "找不到指定的图片版本"}
             if not isinstance(path, str) or not path.strip():
                 return {"ok": False, "error": "请提供有效的导出路径"}
-            saved = self._save_image(image_id, path, fmt, quality)
-            return {
-                "ok": True,
-                "path": saved,
-                "color_profile": self._export_profile(image_id),
-                "verification": self._verify_export(image_id, saved, fmt),
-            }
+            return guard.export(self, image_id, path, fmt, quality)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
 
@@ -1323,6 +1385,9 @@ class Api:
         root_color = self.meta.get(root_id, {}).get("color") or {}
         root_raw = self.raw.get(root_id)
         write_mask = self.write_masks.get(image_id)
+        if image_id == root_id and self.meta[root_id].get("task"):
+            root_raw = self.raw[self.meta[root_id]["task"]["parent_id"]]
+            write_mask = self.global_masks[root_id]
         report: dict[str, Any] = {
             "policy": policy.POLICY_DOC,
             "policy_version": policy.POLICY_VERSION,

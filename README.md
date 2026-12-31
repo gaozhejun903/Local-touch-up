@@ -4,19 +4,39 @@ LocalRetouch 是一款 Windows 桌面修图工具。用一句话描述要修改�
 
 **使用前请确认照片可以发给所选服务。** 分析时，程序会发送整张照片的 JPEG 预览图（长边最多 1280 像素）、描述和可选的框选坐标。即使先框选目标，分析服务仍能看到完整画面。重绘时发送包含周围环境的裁剪图、修复指令和蒙版。如果服务拒收蒙版，程序会尝试只用裁剪图和指令重绘。最终合成在本机完成，写入范围仍由蒙版限定。
 
+## 功能与开发规范
+
+| 工作流程 | 入口和能力 |
+|---|---|
+| [摄影降噪与锐化](modify/摄影降噪与锐化设计规范.md) | 导入页或照片右侧。原尺寸取样、候选对比、本地双阶段 BM3D、色度滤波、多尺度锐化、保护区、可选智能建议与批量导出 |
+| [胶片模拟](modify/胶片模拟SpektraLab集成指令规范.md) | 照片或成片右侧。使用本地 Vulkan 宿主，选择胶片、相纸、强度、曝光、颗粒与光晕 |
+| [局部替换与原色保护](modify/局部图片替换与选区外原色保护工作流规范.md) | 手动选区、矩形、多边形、二值蒙版、独立保护区、外部补丁、图层工程与 PSD |
+| [局部再生成与交付验收](modify/AI局部再生成与选区外零偏差修图工作流.md) | 文件哈希、冻结蒙版、导出复读、实际变化图、ICC 与元数据记录、30 项验收清单 |
+
+开发时同时阅读 [AGENTS.md](AGENTS.md)、[modify/](modify/) 和[实现与测试记录](docs/implementation_status.md)。规范中的旧目录按项目根目录解析。
+
 ## 快速启动
 
 已有打包目录时，双击 `dist\LocalRetouch\LocalRetouch.exe` 即可启动。复制到其他电脑时请保留整个 `LocalRetouch` 文件夹。程序优先使用 Microsoft Edge WebView2 显示窗口。
 
-从源码运行时，在项目根目录打开 PowerShell。以下命令以 Python 3.12 为例。
+源码开发使用 Windows x64、Python 3.13 和 WebView2。项目根目录执行以下命令。安装脚本兼容 python313.exe 或 py -3.13，不修改全局 Python。引擎下载只需在安装或更新时进行，未安装时可继续使用其他功能。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe run_app.py
-```
+~~~powershell
+.\scripts\setup_python313.ps1
+$py = ".\.venv313\Scripts\python.exe"
+& $py scripts\fetch_film_engine.py
+& $py run_app.py
+~~~
 
-后面的开发命令使用 `python`。如果按上面的步骤创建了虚拟环境，可以将其替换为 `.\.venv\Scripts\python.exe`。
+后文的 `python` 命令均使用同一虚拟环境。若本机默认解释器指向旧版，请替换为 `& $py`。
+
+## 纯本地处理
+
+- **局部替换**　选择原图，点「手动选区 / 本地补丁」。描述步骤的框限定最大写入范围。使用多边形逐点描边或导入与原图等大的纯黑白 PNG。授权图白色可写，保护图白色禁止写。画笔与橡皮还可微调。载入补丁后可调整缩放、偏移和柔化。对已对齐、已羽化、同色彩空间的图选「直接写入」。无 ICC 补丁须先确认其真实来源色域。关闭直接写入才能使用颜色匹配、羽化或泊松融合。
+- **独立工程**　成片可保存 .lrproj，再从首页打开。它保存当前基准、图层数据与蒙版，含照片与指令，请按私人资料保管。全图处理产生独立基准，跨步骤返工前请另存前一步工程。PSD 保存 RGB 栅格层、用户蒙版与合并预览。编辑软件重新计算图层混合时可能产生差异，像素验收仍使用 PNG 或 TIFF。
+- **摄影模式**　导入后选纯本地、专业手动或智能分析。单击照片可指定最多 5 个样本中心。白色保护区会排除取样，线上预览会将其遮黑。局部试算选 O 保留原图，A 侧重保真，B 在 A 上增加锐化，C 调整降噪强度，M 使用手动参数。点击切片同步比较，确认后才全图计算。可选保存参数，或对无单图蒙版的照片批量应用，批量结果存入 runtime/exports。可选语义保护需自行提供与 ADE20K 150 类、512 × 512 RGB 输入、NCHW 输出兼容的 models/segformer.onnx。
+- **智能建议**　界面显示域名与待发材料。选择 Responses 或 Chat 并确认后只请求视觉参数建议。每张照片最多 3 次，含重试。下一轮复核使用原图与候选的同位置切片，不含留出样本。设为 0、不给授权、设置无法核算的费用硬上限或遇到异常时使用本地候选。此模式不调用图像编辑接口。
+- **胶片模拟**　独立整图步骤。默认 Portra 400 与 Portra Endura，可预览后再应用。按强度在 sRGB 显示空间混合，应用后创建新版本。引擎只在本机运行，Vulkan 或提交内存不满足要求时面板提示原因。
 
 ## 第一次修图
 
@@ -24,10 +44,12 @@ python -m venv .venv
 2. 点击「自动获取模型」查看候选列表，分别选择支持图片分析和图片编辑的模型，保存后测试连接。「测试连接」只访问 `GET /models`。实际修图还需要 `POST /chat/completions` 返回可解析的分析结果，以及 `POST /images/edits` 接受图片编辑请求。
 3. 选择原始照片或拖入 JPG、PNG、WebP、TIFF、BMP 文件。可以先框出大致范围，再输入“去掉右下角地砖上的纸屑，保留砖缝和旁边的阴影”，点击「分析问题，生成蒙版」。
 4. 放大检查蓝色区域。用画笔补齐纸屑边缘，用橡皮擦掉误选的砖缝。按需修改修复指令、边缘过渡、颜色匹配或泊松融合设置，再点「开始修复」。
-5. 拖动分隔线对比修复前后，检查砖缝是否连续、边缘是否有色差。需要处理另一处时点「继续修下一处」。图层和版本历史保存在本次会话的内存中，关闭程序前请导出需要保留的版本。
-6. 点击「导出成片」，用新文件名保存。建议先存 PNG 母版，再按需另存 JPEG 分享副本（质量可选 85、92、95、100）。**不要选择原文件路径**，保存对话框会建议新文件名，但后端没有拦截同路径写入。
+5. 拖动分隔线对比修复前后，检查砖缝是否连续、边缘是否有色差。需要处理另一处时点「继续修下一处」。未保存的图层和历史在关闭后清空，请先保存工程与成片。
+6. 点击「导出成片」，用新文件名保存。建议先存 PNG 母版，再按需另存 JPEG 分享副本（质量可选 85、92、95、100）。后端拒绝覆盖原片和已有文件。每次另存生成同名 .audit 目录，内有 report.json 及适用的 mask.png、changed.png 和 preview.png。校验失败的母版不会按目标名发布，精度不受支持的副本另标「未验收」。
 
 ## 画布操作与快捷键
+
+当前桌面画布按原图尺寸计算缩放百分比，但显示的是长边最多 1600 像素的 JPEG 预览。大图放到 100% 或 200% 时仍可能看不清原始细节。点「原像素」查看原尺寸 sRGB 工作副本，最终色彩与接缝请再用导出文件复核。
 
 - **滚轮 / `Ctrl+滚轮`**：以鼠标所在位置为中心缩放（适应窗口 ~ 8 倍；触控板捏合同效）；**`Alt+滚轮`** 左右平移视图（向下滚视图向右，不改变缩放）；画布右下角缩放 HUD 显示真实像素百分比，也可点「−」「+」「适应」；**双击画布**在「适应窗口 ↔ 100%（1 图 px = 1 CSS px）」之间切换。
 - **空格 + 左键拖动**（或中键拖动）：平移画布，带边界钳制，成片对比时同样可用。
@@ -44,7 +66,7 @@ python -m venv .venv
 - **删除**：永久移除该层并重新合成（历史版本仍在胶片条里可回看）。
 - **重叠提示**：新蒙版的硬区域与已有启用层重叠 ≥ 2% 时，生成后提示「与「修复 N」重叠 x%」，重叠处按后层优先。
 - 胶片条首项标注「只读」，不能在版本列表中删除。从旧版本继续修复时，后续图层会自动关闭，可再手动打开。
-- **只读自检**：每层显示「接缝 · 纹理」（补丁内外环色差 ΔE 与拉普拉斯噪声比，只读测量、不调用 AI）；接缝 > 15 或纹理比超出 0.35–1.8 时标黄提示复检。
+- **只读自检**：每层显示「接缝 · 纹理」。接缝取内外环平均 RGB 的欧氏距离，纹理取内部与外环的拉普拉斯标准差之比。接缝 > 15 或纹理比超出 0.35–1.8 时标黄提示复检。两项都是启发式指标，不调用 AI。
 - **撤销与图层一致**：`Ctrl+Z` / `Ctrl+Y` 退回或前进到某个版本时，图层列表的勾选与自检按该版本实际应用的层回显；此时再点开关、删除、重生成或继续修，前端会把当前显示的版本作为基准传给后端，先对齐到该版本的应用集合再操作，不会丢掉其它层。
 
 ## 用环境变量配置 API Key
@@ -56,13 +78,13 @@ python -m venv .venv
 
 在项目根目录运行 `.\scripts\set_api_key.bat`，按提示粘贴 Key，输入时屏幕不会回显。脚本设置的是 Windows 用户环境变量。设置后请重新打开终端和应用。
 
-默认配置文件为 `%APPDATA%\LocalRetouch\config.json`，可用 `LOCALRETOUCH_HOME` 指定其他配置目录。直接在界面保存的 Key 会以明文写入配置文件，请勿分享该文件。设置环境变量不会自动清除以前保存的 Key。
+默认配置文件为 `runtime/config.json`，源码和仓库内打包版共用项目运行目录。独立复制的 Windows 发行版默认使用 D:/LocalRetouch/runtime。可用 LOCALRETOUCH_HOME 指定其他配置目录。旧版 APPDATA 配置不会自动迁移。直接在界面保存的 Key 会以明文写入配置文件，请勿分享该文件。设置环境变量不会自动清除以前保存的 Key。
 
 ## 原图保护规范（每次 AI 调用都必须遵守）
 
 完整 20 条见 [`docs/ai_local_regeneration_protection.md`](docs/ai_local_regeneration_protection.md)，代码侧单一事实来源是 `app/core/policy.py`（规则原文、约束句、版本号），项目根 `AGENTS.md` 将其设为强制约定。
 
-- **每次请求都带约束**：分析调用（`/chat/completions`）的 system 提示附加 `ANALYZE_PROMPT_CONSTRAINTS_ZH`，重绘调用（`/images/edits`，含纯提示词退化路径）的 prompt 附加 `EDIT_PROMPT_CONSTRAINTS_EN`：只改蒙版区、匹配曝光/色温/光照/阴影/反射/纹理/噪点/锐度/景深/镜头，禁止全局调整与无关内容改动。
+- **每次请求都带约束**：分析调用（`/chat/completions` 或 `/responses`）的系统提示附加 `ANALYZE_PROMPT_CONSTRAINTS_ZH`，重绘调用（`/images/edits`，含纯提示词退化路径）的 prompt 附加 `EDIT_PROMPT_CONSTRAINTS_EN`：只改蒙版区、匹配曝光/色温/光照/阴影/反射/纹理/噪点/锐度/景深/镜头，禁止全局调整与无关内容改动。
 - **原图像素空间合成**：载入原图时保留原生 8 位 RGB 像素副本（原 ICC 空间）；生成结果只作为补丁素材，父版本原生像素副本起步，仅把蒙版内的生成像素写入（广色域原图只把蒙版内像素从 sRGB 工作空间转回原 ICC）。蒙版外一个像素都不写。
 - **合成门禁**：版本保存前逐像素比对父版本，蒙版外差异像素数必须为 0、各通道最大绝对差必须为 0，否则拒绝保存并报中文错误。
 - **导出后重读校验**：导出完成会重新打开最终文件，与原始照片逐像素比较并校验 ICC 字节，结果写入回执 `verification`（`passed`、`outside_changed_pixels`、`outside_max_abs_diff`、`inside_changed_pixels`、`icc_identical`、`reasons`、`notes`）；有损格式（JPEG / WebP）标注 `lossless_master: false`，仅作分享副本。任何未通过项都会在导出提示里如实显示，不会宣称完全无损。
@@ -72,13 +94,15 @@ python -m venv .venv
 
 - **读取时先取色彩数据**：载入图片（点击选择或拖入）时先读取 ICC 配置、EXIF ColorSpace（sRGB / 未校准）、DPI 与 EXIF 方向，画布顶部会显示识别到的色彩配置（如 `sRGB`、`Display P3`）。
 - **编辑在 sRGB 工作空间**：原图带非 sRGB ICC（如 Display P3、Adobe RGB）时，先转到 sRGB 再交给模型与融合，保证模型看到的颜色与预览一致；蒙版外像素仍保持原值。
-- **导出按原配置输出**：导出以原图原生像素副本为底，只替换蒙版内像素，嵌入原 ICC 字节；原图未标记 ICC 的按 sRGB 输出并嵌入标准 sRGB ICC，避免看图软件各自猜测；EXIF 方向归 1、色彩空间标为 sRGB，DPI 一并保留（PNG / JPEG / WebP / TIFF）。导出完成的提示会写明本次导出的色彩配置与校验结果。
+- **导出按原配置输出**：导出以原图原生像素副本为底，只替换蒙版内像素，嵌入原 ICC 字节；原图未标记 ICC 的按 sRGB 输出并嵌入标准 sRGB ICC，避免看图软件各自猜测；EXIF 方向归 1、sRGB 写入标准 EXIF 标记，广色域写未校准并保留 ICC，DPI 一并保留（PNG / JPEG / WebP / TIFF）。导出完成的提示会写明本次导出的色彩配置与校验结果。
 
 ## 局部修图实测案例与功能设计
 
-[modify 目录](modify/) 收录了两份局部修图工作流和两份功能设计。当前应用可以分析照片、编辑蒙版、生成局部补丁、管理修复图层并校验导出结果。下方的灯带案例记录了独立修图流程，两份设计中的专用工具尚未集成到桌面应用。
+[modify 目录](modify/) 收录了两份局部修图工作流和两份功能设计。当前应用可以分析照片、编辑蒙版、生成局部补丁、管理修复图层并校验导出结果。下方的灯带案例记录了独立修图流程，另可运行 `scripts/check_effects.py` 验证新版后端和本机 GPU。
 
 ### 杭州奥体中心夜景灯带修复
+
+本地打开 [灯带样片对比页](docs/check_eg.html) 可切换中间稿与 P3 修正版，在 100% 或 200% 下对照原图。下表对应仓库已有样图。运行 `python -m unittest -v tests.test_check_eg` 还可用固定蒙版和已知候选回放应用后端，检查导出是否越界及羽化影响。该测试不上传照片，临时输出自动清理。
 
 这次修复只允许去掉右下角弧形灯带上的蓝白投影，延续左侧暖色墙面。为了让模型看清周围的光线和透视，操作者从 [5314 × 3017 的原始照片](check_eg/微信图片_20260714223736_718_112.jpg) 裁出 1536 × 960 的参考图。最终可以写入的范围更小，沿灯带轮廓划定的多边形只包含 114,079 个像素。
 
@@ -97,11 +121,7 @@ python -m venv .venv
 
 ### 摄影降噪、锐化与胶片模拟
 
-这两项设计涉及整张照片的处理，需要用户单独选择。当前局部修复流程不会自动给整张照片降噪、锐化或套用胶片效果。
-
-**[摄影降噪与锐化](modify/摄影降噪与锐化设计规范.md)** 计划先从原片截取暗部、细密纹理、文字和点光源等有代表性的区域，在相同切片上比较多组参数。自动模式可请视觉模型辅助判断，手动模式允许调整强度、半径和保护区。如果树叶、幕墙或文字出现涂抹，应减弱处理或保留原片。选定参数后再处理全图。
-
-**[SpektraLab 胶片模拟](modify/胶片模拟SpektraLab集成指令规范.md)** 计划在局部修复后增加可选步骤。用户选择胶片和相纸后，由本地 Vulkan 引擎渲染一个新版本，保留修复前后的对照。该步骤按设计无需上传照片。集成前还需验证 Windows 宿主程序、显卡兼容性和再分发许可。
+全图工具均需单独选择，不会随局部修复自动运行。对比方法、范围限制和本机实测见[回归报告](docs/implementation_status.md)。
 
 ## 代码与设计文档
 
@@ -124,7 +144,12 @@ tests/                test_core.py、test_gui_smoke.py、shots/ 截图与交互�
 
 ```powershell
 $env:PYTHONIOENCODING = 'utf-8'
-python -m unittest tests.test_core
+$py = ".\.venv313\Scripts\python.exe"
+# 有可用 Vulkan 引擎时开启真机测试
+$env:LOCALRETOUCH_REAL_FILM = '1'
+& $py -m unittest discover -s tests -p 'test_*.py'
+# 将对比页、PNG、工程和验收记录写入独立的 runtime/check-日期-时间 目录
+& $py scripts/check_effects.py
 python run_app.py --selftest "$env:TEMP\LocalRetouch-source.json"
 Get-Content -Raw -Encoding UTF8 "$env:TEMP\LocalRetouch-source.json"
 ```
@@ -137,6 +162,8 @@ Get-Content -Raw -Encoding UTF8 "$env:TEMP\LocalRetouch-source.json"
 python tests\test_gui_smoke.py
 python -m pip install playwright
 python -m playwright install chromium
+# 下列脚本默认使用已安装的 Chrome，接入本地 Python 后端
+python tests\studio_smoke.py
 python tests\shots\_interact.py
 python tests\shots\_shots.py
 ```
@@ -154,5 +181,12 @@ Get-Content -Raw -Encoding UTF8 .\out.json
 
 - 视觉模型返回矩形框，程序没有用本地分割模型细化轮廓。目标形状不规则时，请在生成前手动修整蒙版。
 - 大范围修复最多拆成 2×2 个重叠块，分别重绘后再拼接。单块超过 2048 像素时可能缩放，建议放大检查细节和拼接处。
-- 桌面界面提供 PNG 和 JPEG。后端还可识别 TIFF、WebP 和 BMP 导出请求。JPEG 即使选质量 100 也可能改变选区外像素。
+- 桌面成片导出提供 PNG、TIFF 和 JPEG，分层文件另有 PSD 入口。后端还可识别 WebP 和 BMP 导出请求。JPEG 即使选质量 100 也可能改变选区外像素。
 - 离线自检无法验证真实服务的模型权限、蒙版支持和尺寸限制。如果能获取模型但修复失败，请根据失败阶段检查对应接口。
+
+
+## 许可与来源
+
+LocalRetouch 按 GPL-3.0-or-later 发布，见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。[应用源码](https://github.com/gaozhejun903/Local-touch-up/tree/dev/main) 与打包脚本一同提供。
+
+胶片模拟引擎来自 SpektraLab（© JamesQiu2005，GPL-3.0-or-later），衍生自 Andrea Volpato 的 spektrafilm。固定版本为 spektralab-windows-v2.5.0-beta.1。[对应引擎源码包](https://github.com/JamesQiu2005/SpektraLab/releases/download/spektralab-windows-v2.5.0-beta.1/SpektraLab-2.5.0-beta.1-windows-x64-source.zip)。配置与放大 LUT 使用 CC BY-SA 4.0，随包保留上游许可、变更及第三方声明。二进制资源由脚本获取，不提交到 Git。

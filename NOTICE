@@ -1,0 +1,14 @@
+LocalRetouch is distributed under GPL-3.0-or-later. See LICENSE.
+Source https://github.com/gaozhejun903/Local-touch-up/tree/dev/main
+
+The optional local film simulation uses the unmodified SpektraLab Windows host
+© JamesQiu2005, GPL-3.0-or-later, derived from Andrea Volpato's spektrafilm.
+Revision acef77a18e2d8d6f1e94e03155877715fdb234bb (spektralab-windows-v2.5.0-beta.1)
+Source https://github.com/JamesQiu2005/SpektraLab/releases/download/spektralab-windows-v2.5.0-beta.1/SpektraLab-2.5.0-beta.1-windows-x64-source.zip
+Film and paper profiles and enlarger LUTs from spektrafilm are CC BY-SA 4.0.
+The engine's original notices, source references and profile changes are
+included under vendor/spektralab/licenses together with SOURCE.txt in its parent.
+These cover LibRaw (LGPL 2.1), Lensfun (LGPL 3.0 or later, calibration data
+CC BY-SA 3.0), GLib, OpenEXR, libheif, libjpeg-turbo, libpng, Little CMS, stb,
+Vulkan-Headers and other bundled components. Refer to each original notice.
+No endorsement by the upstream developers or film manufacturers is implied.

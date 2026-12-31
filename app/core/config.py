@@ -6,7 +6,7 @@
 - 中转站地址 / 模型名：环境变量 LOCALRETOUCH_BASE_URL / LOCALRETOUCH_CHAT_MODEL /
   LOCALRETOUCH_IMAGE_MODEL > 配置文件 > 默认值。
 
-配置目录优先级：显式传入的 config_dir > 环境变量 LOCALRETOUCH_HOME > %APPDATA%\\LocalRetouch。
+配置目录优先级：显式传入的 config_dir > 环境变量 LOCALRETOUCH_HOME > 项目运行目录。
 配置文件为 UTF-8 编码的 config.json。写盘时不打印日志，避免密钥泄漏到控制台。
 """
 
@@ -61,10 +61,18 @@ def get_config_dir(config_dir: Optional[str | os.PathLike] = None) -> Path:
     env_home = _env("LOCALRETOUCH_HOME")
     if env_home:
         return Path(env_home)
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return Path(appdata) / "LocalRetouch"
-    return Path.home() / "AppData" / "Roaming" / "LocalRetouch"
+    if os.name == "nt":
+        import sys
+        if getattr(sys, "frozen", False):
+            base = Path(sys.executable).resolve().parent
+            if base.parent.name == "dist" and (base.parent.parent / "run_app.py").is_file():
+                base = base.parent.parent
+            else:
+                base = Path("D:/LocalRetouch")
+        else:
+            base = Path(__file__).resolve().parents[2]
+        return (base if base.drive.upper()=="D:" else Path("D:/LocalRetouch")) / "runtime"
+    return Path.home() / ".localretouch"
 
 
 def config_path(config_dir: Optional[str | os.PathLike] = None) -> Path:

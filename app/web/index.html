@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LocalRetouch 局部修图</title>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="studio.css">
 </head>
 <body data-state="empty">
   <div class="ambient" id="ambient" aria-hidden="true"></div>
@@ -65,6 +66,7 @@
           </div>
           <div class="stage-hint" id="stageHint">拖入照片，或点击下方按钮选择文件</div>
           <div class="head-actions">
+            <button class="btn ghost small" id="nativeView" hidden>原像素</button>
             <button class="btn ghost small" id="btnUndo" type="button" title="撤销 (Ctrl+Z)" disabled>撤销</button>
             <button class="btn ghost small" id="btnRedo" type="button" title="重做 (Ctrl+Shift+Z 或 Ctrl+Y)" disabled>重做</button>
             <button class="btn ghost small peek-btn" id="btnPeek" type="button" title="按住查看本轮修改前的原图（快捷键 \）" aria-label="按住看原图">按住看原图</button>
@@ -121,9 +123,11 @@
       <div class="insp-section" data-for="empty">
         <header class="insp-head">
           <span class="kicker">开始</span>
-          <h2 class="panel-title">按顺序完成一次局部修复</h2>
+          <h2 class="panel-title">选择工作流程</h2>
           <p class="muted">四步走完就得到一张只有问题区域被修改的照片。</p>
         </header>
+        <button class="btn ghost" id="photoPick">摄影降噪与锐化</button>
+        <button class="btn quiet" id="loadProject">打开图层工程</button>
         <ol class="flow-list">
           <li><span>1</span><div><b>导入</b><i>拖入照片，或点击画布中间选择文件</i></div></li>
           <li><span>2</span><div><b>描述</b><i>说清哪里出了问题，可先在图上框出大致范围</i></div></li>
@@ -137,16 +141,23 @@
         <header class="insp-head">
           <span class="kicker">第 2 步 / 共 4 步</span>
           <h2 class="panel-title">描述问题</h2>
-          <p class="muted">说清哪里出了问题。可先在画布上拖出大致范围，不框也可以。</p>
+          <p class="muted">说清哪里出了问题。可框出最大允许修改范围，框外像素受保护。</p>
         </header>
+        <div class="studio-row">
+          <button class="btn ghost small photo-tool">降噪与锐化</button>
+          <button class="btn ghost small film-tool">胶片模拟</button>
+        </div>
         <label class="field-label" for="descInput">问题描述</label>
         <textarea id="descInput" class="field" rows="4" placeholder="例如：右下角这块颜色溢出了，边缘发绿"></textarea>
         <div class="hint-chip" id="hintChip" hidden>
-          <span>已框选参考范围</span>
+          <span>已限定最大可写范围</span>
           <button class="link-btn" id="btnClearHint" type="button">清除</button>
         </div>
+        <p class="hint">分析将发送整图预览、描述及框选坐标。重绘发送周围裁片和指令，服务拒绝蒙版时可能仅发送裁片与指令。</p>
         <div class="panel-actions">
           <button class="btn primary full" id="btnAnalyze" type="button">分析问题，生成蒙版</button>
+          <button class="btn ghost full" id="manualMask">手动选区 / 本地补丁</button>
+          <button class="btn quiet full" id="exportCurrent">导出当前版本</button>
         </div>
       </div>
 
@@ -171,13 +182,38 @@
           <span class="tag" id="issueTag">色块溢出</span>
           <p class="interp" id="interpText"></p>
         </div>
+        <div class="studio-row">
+          <button class="btn ghost small" id="polygon">多边形</button>
+          <button class="btn ghost small" id="maskIn">导入蒙版</button>
+          <button class="btn ghost small" id="maskOut">存蒙版</button>
+        </div>
+        <div class="studio-row">
+          <button class="btn ghost small" id="protectIn">保护区 PNG</button>
+          <button class="btn quiet small" id="protectOff">取消保护区</button>
+        </div>
+        <p class="hint" id="maskInfo">白色可写，保护区白色不可写。多边形逐点点击，满三点自动闭合。</p>
+        <details id="localPatch"><summary>使用本地补丁</summary>
+          <button class="btn ghost small" id="patchIn">选择补丁</button>
+          <button class="btn quiet small" id="patchOff">取消补丁</button>
+          <div id="patchFields" hidden>
+            <img id="patchThumb" alt="补丁预览">
+            <p class="hint" id="patchInfo"></p>
+            <label><input type="checkbox" id="assume"> 确认未标记的补丁使用 sRGB</label>
+            <label><input type="checkbox" id="direct" checked> 已羽化，直接写入</label>
+            <label><input type="checkbox" id="fitPatch"> 对齐选区外接框</label>
+            <div class="studio-row"><label>横移 px<input type="number" id="dx" value="0"></label>
+            <label>纵移 px<input type="number" id="dy" value="0"></label></div>
+            <div class="studio-row"><label>缩放倍数<input type="number" id="scale" value="1" min=".05" step=".01"></label>
+            <label>柔化 px<input type="number" id="blur" value="0" min="0" max="12" step=".1"></label></div>
+          </div>
+        </details>
         <label class="field-label" for="instrInput">修复指令（可编辑）</label>
         <textarea id="instrInput" class="field mono-small" rows="5" spellcheck="false"></textarea>
         <div class="control-row">
           <label class="field-label" for="featherRange">边缘过渡</label>
           <output class="mono" id="featherOut" for="featherRange">0.012</output>
         </div>
-        <input type="range" id="featherRange" min="0.002" max="0.05" step="0.002" value="0.012">
+        <input type="range" id="featherRange" min="0" max="0.05" step="0.002" value="0.012">
         <label class="toggle-row"><span>颜色匹配</span><input type="checkbox" id="chkColor" checked><span class="switch" aria-hidden="true"></span></label>
         <label class="toggle-row"><span>泊松融合</span><input type="checkbox" id="chkPoisson"><span class="switch" aria-hidden="true"></span></label>
         <div class="panel-actions">
@@ -205,13 +241,17 @@
           <p class="note" id="resultNote"></p>
           <div class="result-meta mono"><span id="resultMode"></span><span id="resultElapsed"></span></div>
         </div>
+        <div class="studio-row">
+          <button class="btn ghost small photo-tool">降噪与锐化</button>
+          <button class="btn ghost small film-tool">胶片模拟</button>
+        </div>
         <div class="layers-block" id="layersBlock" hidden>
           <div class="control-row"><span class="field-label">修复图层</span><span class="muted layers-tip">关闭某层会从原图重新合成，不影响其他层</span></div>
           <ul class="layers-list" id="layersList"></ul>
         </div>
         <div class="export-row">
           <label class="field-label" for="exportFmt">导出格式</label>
-          <select id="exportFmt" class="field compact"><option value="png">PNG 无损</option><option value="jpeg">JPEG 高质量</option></select>
+          <select id="exportFmt" class="field compact"><option value="png">PNG 无损</option><option value="tiff">TIFF 无损</option><option value="jpeg">JPEG 分享副本</option></select>
         </div>
         <div class="export-row">
           <label class="field-label" for="exportQuality">JPEG 质量</label>
@@ -219,6 +259,7 @@
         </div>
         <div class="panel-actions">
           <button class="btn primary full" id="btnExport" type="button">导出成片</button>
+          <div class="studio-row"><button class="btn ghost small" id="saveProject">保存图层工程</button><button class="btn ghost small" id="savePSD">导出 PSD</button></div>
           <button class="btn ghost full" id="btnNextFix" type="button">继续修下一处</button>
           <button class="btn quiet full" id="btnDiscard" type="button">放弃本次</button>
         </div>
@@ -268,6 +309,7 @@
   </div>
 
   <div class="toast-wrap" id="toasts" aria-live="polite"></div>
+  <script src="studio.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
