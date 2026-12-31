@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "bridge": "real",
+  "state": "empty",
+  "title": "LocalRetouch 局部修图",
+  "steps": [],
+  "has_api": true,
+  "steps_count": 4,
+  "mode_text": "未配置",
+  "version": "0.1.0",
+  "boot_ok": true
+}
