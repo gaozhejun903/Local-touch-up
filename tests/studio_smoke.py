@@ -16,10 +16,14 @@ def main():
     with tempfile.TemporaryDirectory() as td, sync_playwright() as pw:
         os.environ["LOCALRETOUCH_HOME"] = td
         api = Api(td)
-        browser = pw.chromium.launch(channel=os.environ.get("LR_BROWSER", "chrome"),args=["--disable-gpu"])
-        page = browser.new_page(viewport=dict(width=1440, height=920))
+        browser = pw.chromium.launch(
+            channel=os.environ.get("LR_BROWSER", "chrome"), args=["--disable-gpu"]
+        )
+        page = browser.new_page(viewport={"width": 1440, "height": 920})
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
+        requests = []
+        page.on("request", lambda r: requests.append(r.url))
         page.on("dialog", lambda d: d.accept())
         page.set_default_timeout(30000)
 
@@ -44,12 +48,35 @@ def main():
             if os.getenv("LR_SHOTS"):
                 page.screenshot(path=str(ROOT / "build" / (name + ".png")))
 
+        for width, height in ((820, 540), (1366, 768), (1920, 1080)):
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_selector("#btnPick")
+            assert not page.locator("#openExample,#cover,#stageEmpty img").count()
+            assert page.locator("#inspector").is_hidden()
+            for selector in ("#btnPick", "#photoPick", "#loadProject", ".import-note"):
+                box = page.locator(selector).bounding_box()
+                assert (
+                    box
+                    and 0 <= box["x"] <= width - box["width"]
+                    and 0 <= box["y"] <= height - box["height"]
+                )
+            snap(f"home-{width}")
+        assert not api.images
+        assert all(
+            "sample.jpg" not in url and "check_eg" not in url for url in requests
+        )
+        page.set_viewport_size({"width": 1440, "height": 920})
         snap("empty")
+        click("#photoPick")
+        page.wait_for_selector("#sceneImg")
+        click("#closeWork")
+        page.reload()
+        page.wait_for_function("window.__lrBridge==='real'")
         click("#btnPick")
         click("#manualMask")
         click("#polygon")
         for x, y in [(90, 90), (240, 80), (200, 178)]:
-            page.locator("#imageHolder").click(position=dict(x=x, y=y))
+            page.locator("#imageHolder").click(position={"x": x, "y": y})
         page.wait_for_function(
             "document.getElementById('maskInfo').textContent.includes('SHA-256')"
         )

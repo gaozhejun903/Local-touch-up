@@ -97,30 +97,24 @@ input[type=range]::-webkit-slider-thumb{background:var(--accent);box-shadow:none
 .workcontrols label{overflow-wrap:anywhere}
 #scene{grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,1fr)}
 #workbench .workgrid{grid-template-columns:minmax(0,1fr) min(32vw,340px)}
-/* Import screen */
-body[data-state=empty] .workspace{grid-template-columns:minmax(0,1fr) clamp(320px,30vw,455px)}
-body[data-state=empty] .stage-head{display:none}
-body[data-state=empty] .stage-view{margin:22px;border-radius:18px;background:#eef5ff}
-.stage-empty{padding:0;isolation:isolate;overflow:hidden}
-#cover,.stage-empty::before{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:top;z-index:-2}
-.stage-empty::before{content:"";z-index:-1;background:linear-gradient(180deg,#f0f6ff 0%,#f0f6fff5 24%,#f0f6ff00 69%)}
-.drop-card,.drop-card:hover,.stage.dragover .drop-card{align-items:start;justify-content:flex-start;background:none;border:none;transform:none;box-shadow:none;backdrop-filter:none;text-align:left;width:100%;height:100%;max-width:none;padding:clamp(32px,9vh,120px) 8%;gap:14px;border-radius:0;color:var(--text)}
-.stage.dragover .drop-card{outline:2px dashed var(--accent);outline-offset:-16px}
-.drop-card h2{font-size:clamp(32px,3.3vw,54px);font-weight:600;letter-spacing:.02em;line-height:1.25}
-.drop-card p{color:var(--secondary);font-size:15px}
-.drop-card small{font:11px var(--mono);color:#425478;letter-spacing:.06em}
-.drop-icon{background:none;border:none;box-shadow:none;display:none}
-#btnPick{font-size:15px;height:46px;padding:0 33px}
-#openExample{position:absolute;z-index:1;left:8%;bottom:6%;background:#fffffff2;border:1px solid #fff;color:var(--text);font:inherit;cursor:pointer;padding:10px 16px;border-radius:8px}
-[data-for=empty] .kicker{display:block;font:11px var(--mono);letter-spacing:.13em}
-[data-for=empty] .panel-title{font-size:26px;margin:10px 0}
-[data-for=empty].insp-section{justify-content:safe center;padding:clamp(24px,3vw,55px);gap:26px}
-.launcher{display:grid}
-.launcher button{display:flex;align-items:center;padding:19px 0;gap:16px;text-align:left;background:none;border:0;border-top:1px solid var(--hairline);color:var(--text);font:600 15px var(--font);cursor:pointer}
-.launcher button:last-child{border-bottom:1px solid var(--hairline)}
-.launcher button:hover{color:var(--accent)}
-.launcher small{display:block;margin-top:6px;color:var(--tertiary);font:12px/1.6 var(--font)}
-.launcher svg{width:24px;fill:none;stroke:var(--accent);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+/* The empty workspace never requests a photograph. */
+body[data-state=empty] .workspace{grid-template-columns:minmax(0,1fr)}
+body[data-state=empty] :is(.stage-head,#inspector,#stepBar,#modeChip){display:none}
+body[data-state=empty] .top-actions{grid-column:3}
+body[data-state=empty] .stage-view{margin:0;background:#f5f7fb;border-radius:0}
+.stage-empty{flex-direction:column;gap:22px;overflow:auto;padding:24px}
+.drop-card,.drop-card:hover,.stage.dragover .drop-card{width:min(650px,86%);min-height:clamp(285px,45vh,400px);justify-content:center;flex-shrink:0;gap:10px;padding:24px;border:1.5px dashed #bdcee8;border-radius:18px;background:#fff;box-shadow:0 6px 24px #2a477406;transform:none}
+.drop-card:hover,.stage.dragover .drop-card{border-color:#6494e8;background:#fcfdff}
+.stage.dragover .drop-card{background:#eaf2ff}
+.import-art{width:92px;height:74px;margin-bottom:10px}
+.drop-card h2{font-size:23px;font-weight:600;letter-spacing:0;line-height:1.35}
+.drop-card p{color:#64748c;font-size:13px;margin:0 0 15px}
+#btnPick{font-size:15px;height:43px;padding:0 37px}
+.launcher{display:flex;gap:12px;align-items:center}
+.launcher button{display:flex;align-items:center;padding:9px 16px;gap:9px;border:0;background:none;border-radius:8px;color:var(--secondary);font:500 14px var(--font);cursor:pointer}
+.launcher button:hover{color:var(--accent);background:var(--accent-soft)}
+.launcher svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.import-note{margin:0;font-size:12px;color:#677890}
 @media(max-width:1110px){
  .photo-name,.photo-chip .thumb,.brand-sub{display:none}
  .steps li,.steps li.active{padding:0 10px}
@@ -146,16 +140,12 @@ body[data-state=empty] .stage-view{margin:22px;border-radius:18px;background:#ee
  .insp-section{gap:9px}
  .filmstrip{min-height:58px;padding:2px 10px}
  .history-list li img{height:31px;width:42px}
- .launcher button{padding:12px 0}
- [data-for=empty].insp-section{gap:13px}
  .head-actions .btn{height:26px}
  #workbench[open]{gap:9px;padding:12px}
 }
 
-#cover{top:0;height:100%;object-position:center 35%}
 #btnPick{box-shadow:0 4px 14px #1558cf26}
 #dropCard{cursor:pointer}
-#dropCard small{background:#eef5ffee;padding:4px 8px;border-radius:6px}
 #workbench,.modal.glass,dialog.fusion{box-shadow:0 16px 80px #1b355c29}
 #workbench .workcanvas{background:#f0f3f8}
 #workbench input[type=number]{width:100%}
@@ -182,8 +172,8 @@ body[data-state=empty] .stage-view{margin:22px;border-radius:18px;background:#ee
 @media(max-height:640px){
  .drop-card,.drop-card:hover{padding-top:28px;gap:8px}
  .drop-card p{margin-bottom:6px}
- .drop-card small{display:none}
- body[data-state=empty] .stage-view{margin:12px}
+ .stage-empty{gap:13px;padding:14px}
+ .import-art{height:56px;margin:0}
 }
 
 dialog.fusion{width:min(96vw,1536px);height:94vh;max-width:97vw;max-height:96vh;overflow:hidden}
@@ -227,6 +217,8 @@ dialog.fusion[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:
 
 .fusion #evaluation {white-space:pre-line;line-height:1.65;margin:0;padding:9px;background:#eef6ff;color:#225286;border-radius:8px;font-variant-numeric:tabular-nums}
 .fusion #evaluation.review {background:#fff5e3;color:#835019}
+#metricsBox summary {cursor:pointer;color:var(--secondary);font-weight:500}
+#metricValues {white-space:pre-line;line-height:1.75;font-variant-numeric:tabular-nums;padding:8px 0;color:var(--secondary)}
 #manualBox {border:1px solid #dbe4ef;background:#fff;border-radius:10px;padding:10px}
 #manualBox summary {font-weight:600;color:#1d477a;cursor:pointer}
 #manualBox[open] summary {margin-bottom:12px}

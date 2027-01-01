@@ -8,14 +8,17 @@ import time
 from pathlib import Path
 from unittest.mock import Mock
 
+import cv2
+import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.core import guard, providers
+from app.core import fusion, guard, imaging, providers, seams
 from app.core.bridge import Api
 from tests.test_check_eg import (
+    FINAL,
     SOURCE,
     authorized_mask,
     digest,
@@ -24,18 +27,78 @@ from tests.test_check_eg import (
 )
 
 
-def comparison(folder, previous):
-    html = (ROOT / "docs/check_eg.html").read_text(encoding="utf8")
-    labels = {
-        "master": "Adobe 云端回传 · 离线融合"
-        if previous
-        else "Adobe 云端直连 · 初次融合"
+def appearance(folder, baseline, mask):
+    """Inspect the two published files against the reference only after export."""
+    roi = Image.fromarray(mask).getbbox()
+    left, top, right, bottom = roi
+    area = mask[top:bottom, left:right]
+    core = cv2.distanceTransform(area.astype(np.uint8), cv2.DIST_L2, 5) > 6
+
+    def load(path):
+        frame, _ = imaging.load_image_with_color(str(path))
+        return fusion.lab(np.asarray(frame.crop(roi)))
+
+    truth = load(FINAL)
+
+    def score(path):
+        plane = load(path)
+        delta = seams.delta_e00(plane[area], truth[area])
+        gradient = np.abs(cv2.Sobel(plane[..., 0], -1, 1, 0) / 8)
+        return {
+            "mean_de00": float(delta.mean()),
+            "median_de00": float(np.median(delta)),
+            "p95_de00": float(np.percentile(delta, 95)),
+            "horizontal_gradient_p99": float(np.percentile(gradient[core], 99)),
+            "lightness_std": float(plane[core, 0].std()),
+        }
+
+    results = {
+        "reference": score(FINAL),
+        "previous": score(baseline / "master.png"),
+        "current": score(folder / "master.png"),
     }
+    (folder / "appearance.json").write_text(
+        json.dumps(results, indent=2), encoding="utf8"
+    )
+    print(json.dumps(results), flush=True)
+
+
+def comparison(folder, previous, baseline=None):
+    html = (ROOT / "docs/check_eg.html").read_text(encoding="utf8")
+    labels = {"master": "新版 · 原片材质" if previous else "Adobe 云端直连 · 初次融合"}
     if previous:
         direct = previous.resolve().parents[1]
         if direct.parent == folder.parent and (direct / "master.png").is_file():
             labels[f"../{direct.name}/master"] = "同一份 Adobe 回传 · 初次融合"
-    model = json.dumps(labels, ensure_ascii=False).replace("<", r"<")
+    if baseline:
+        older = baseline.resolve()
+        if older.parent != folder.parent or not (older / "master.png").is_file():
+            raise ValueError("基线必须位于 runtime 内并含 master.png")
+        html = html.replace(
+            "左侧为原始 JPG，右侧为所选 PNG。",
+            "左侧可切换上一版和原片，右侧默认为本次修复。",
+        )
+        html = html.replace(
+            '<select id="pick"',
+            '<select id="basePick" aria-label="左侧对照"><option>上一版</option><option>原片</option></select><select id="pick"',
+        )
+        html = html.replace("全看原图", "全看左图").replace(
+            "<label>原图", "<label>左图"
+        )
+        html = html.replace(
+            "const results = {};",
+            """
+const originalImage=document.querySelector('#original img');
+const source=originalImage.src;
+const previous="""
+            + json.dumps("../" + older.name + "/master.png").replace("<", r"\u003c")
+            + """;
+const baseSelect=document.getElementById('basePick');
+baseSelect.onchange=()=>{originalImage.src=baseSelect.selectedIndex?source:previous;};
+baseSelect.onchange();
+const results = {};""",
+        )
+    model = json.dumps(labels, ensure_ascii=False).replace("<", r"\u003c")
     html = html.replace("../check_eg/", "../../check_eg/").replace(
         "const results = {};",
         f"const results = {model};",
@@ -52,6 +115,7 @@ def main():
     mode.add_argument("--replay", type=Path, help="离线复用真实 Adobe 回传目录")
     parser.add_argument("--entry", type=int, default=68)
     parser.add_argument("--light", type=float, default=-12)
+    parser.add_argument("--baseline", type=Path, help="上版输出目录，仅用于生成对比页")
     args = parser.parse_args()
     previous = args.replay
     if previous:
@@ -87,6 +151,8 @@ def main():
     def rpc(fn, args):
         if fn.startswith("_") or "film" in fn:
             raise AssertionError(fn)
+        if fn == "pick_image":
+            return api.load_image_path(str(SOURCE))
         if fn == "export_image":
             reply = api.export_image_path(
                 args[0], str(folder / "master.png"), *args[1:]
@@ -117,16 +183,16 @@ def main():
         )
         pg.goto((ROOT / "app/web/index.html").as_uri())
         pg.wait_for_function("window.__lrBridge==='real'")
-        pg.wait_for_function(
-            "document.querySelector('#openExample').innerText.includes('奥体')"
-        )
+        pg.wait_for_selector("#btnPick")
+        assert not pg.locator("#openExample, #cover, #stageEmpty img").count()
+        assert not api.images
 
         def snap(n):
             pg.screenshot(path=str(folder / (n + ".png")))
 
         try:
             snap("home")
-            pg.click("#openExample")
+            pg.click("#btnPick")
             pg.fill(
                 "#descInput",
                 "去掉下方弧形裙楼墙面整条蓝白投影，包括沿外墙向右上方弯曲变窄的最末端（图宽 82% 至 90%、图高 17% 至 42%）。暖杏色哑光墙板从左端平滑延续到右端最上方转角，不留蓝边白斑。保留弧度、低对比竖缝和原有自然阴影，保持玻璃窗、道路反射、金色灯线等其他区域不变。",
@@ -151,6 +217,8 @@ def main():
                 assert "sRGB" in pg.locator("#remoteSend").inner_text()
                 pg.click("#remoteSend")
             pg.wait_for_selector("#applyVariant:enabled", timeout=90000)
+            if previous:
+                assert pg.locator("#variants .chosen").get_attribute("data-key") == "N"
             snap("fusion")
             pg.set_viewport_size({"width": 820, "height": 540})
             for sel in (
@@ -201,16 +269,30 @@ def main():
                 if pg.locator('[data-key="F+"]').count():
                     pg.click('[data-key="F+"]')
                     pg.wait_for_selector("#applyVariant:enabled")
+                pg.uncheck("#surfaceFill")
+                pg.uncheck("#manualOn")
+                pg.click("#retry")
+                pg.wait_for_selector("#applyVariant:enabled", timeout=90000)
+                assert pg.locator("#variants .chosen").get_attribute("data-key") == "N+"
+                pg.select_option("#inspectZoom", "0")
                 pg.locator("#evaluation").scroll_into_view_if_needed()
                 snap("adjusted")
             pg.select_option("#inspectZoom", "2")
             snap("detail")
+            if not previous and pg.locator('[data-key="N"]').count():
+                pg.click('[data-key="N"]')
+                pg.wait_for_selector("#applyVariant:enabled")
             pg.click("#applyVariant")
             pg.wait_for_selector("body[data-state=result]", timeout=30000)
             pg.wait_for_selector(".layer-actions button:text-is('重新融合')")
             snap("result")
+            if previous:
+                assert "Adobe" in pg.locator("#resultMode").inner_text()
+                assert "N+" in pg.locator(".layer-qa").inner_text()
             pg.click(".layer-actions button:text-is('重新融合')")
             pg.wait_for_selector("#applyVariant:enabled", timeout=90000)
+            if previous:
+                assert pg.locator("#variants .chosen").get_attribute("data-key") == "N+"
             pg.click("#abort")
             assert len(api.edits) == 1 and not api.fusions
             pg.click("#btnUndo")
@@ -243,7 +325,9 @@ def main():
     out, profile, _ = read_rgb(folder / "master.png")
     report = measure(arr, out, mask)
     assert profile == icc and report["outside"] == 0 and report["inside"] > 0
-    comparison(folder, previous)
+    comparison(folder, previous, args.baseline)
+    if args.baseline and FINAL.is_file():
+        appearance(folder, args.baseline, mask)
     print(report, "ICC OK, no fallback provider", flush=True)
 
 

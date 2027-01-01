@@ -1,5 +1,7 @@
 # Adobe 云端编辑与局部融合验收
 
+本页记录早期 F+ 的验收。后续首页调整和 N+ 的同素材实测见[原片材质与边界复核](material_validation.md)。
+
 2027 年 1 月 1 日，Windows x64，Python 3.13.9。基线为 `783eaf9`。测试机使用 Ryzen 9 8945HX，系统可见内存 31.3 GiB。运行时设置 `LOCALRETOUCH_NO_GPU=1`，OpenCV 关闭 OpenCL，浏览器关闭 GPU 加速。本地完成裁片准备、对齐、融合、显示和母版核验。
 
 ## 云端调用范围

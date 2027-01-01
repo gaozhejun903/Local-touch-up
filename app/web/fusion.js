@@ -1,5 +1,5 @@
 /* A preview holds a frozen source and never enters history until Apply. */
-window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatch,clearPatch}) {
+window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatch}) {
   const $ = id => document.getElementById(id);
   const route=$('route'), mode=$('blendMode'), direct=$('direct');
   const controls=['align','partition','light','tint','grainMatch','sharpMatch'];
@@ -38,15 +38,6 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
     $('revealPS').hidden=true;
     sync();
   }
-  $('launchRepair').onclick=()=>$('btnPick').click();
-  if(!S.mock && S.api.example) setTimeout(()=>call('example',true).then(r=>{
-    $('cover').src=r.preview;
-    $('openExample').textContent='打开'+r.name+'样片　↗';
-  }).catch(()=>{}),150);
-  bind('openExample',async()=>{
-    const r=S.mock?await call('pick_image'):await call('example',false);
-    applyImage(r.image);
-  });
   bind('sendPS',async()=>{
     if(!$('instrInput').value.trim()) throw Error('请先填写给 Photoshop 的修复指令');
     const r=await call('prepare_ps',S.baseId,{...S.maskSpec,limit:S.hintBox},$('instrInput').value.trim());
@@ -137,7 +128,9 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
       <div class="workgrid"><div class="workcanvas"><div id="cropView"><img alt=""></div></div>
       <aside class="workcontrols">
         <strong>比较同一份补丁</strong><div id="variants"></div>
-        <p id="evaluation"></p><button class="btn ghost small" id="locate">定位最明显的接缝</button>
+        <p id="evaluation" role="status"></p>
+        <details id="metricsBox"><summary>查看检测详情</summary><p id="metricValues"></p></details>
+        <button class="btn ghost small" id="locate">定位最明显的接缝</button>
         <details id="manualBox"><summary>左右独立校色与过渡</summary>
           <label><input id="manualOn" type="checkbox"> 加入手动候选 M</label>
           <div class="side-fields" id="sideFields"><span>参数</span><b>左侧</b><b>右侧</b></div>
@@ -158,6 +151,7 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
       const img=$('cropView').firstChild, view=$('cropView'), status=$('previewStatus');
       const type=$('inspectType'), zoom=$('inspectZoom'), apply=$('applyVariant'), abort=$('abort');
       let key,data,closed=false,seq=0,busy=false,dirty=false,hotspot=0;
+      let restore=edit?.transform?.fusion?.candidate;
       const sides=['left','right'];
       const params=[['light','明度 L*',-15,15],['a','绿 / 红 a*',-6,6],['b','蓝 / 黄 b*',-6,6],['width','羽化 px',0,128],['entry','端部 px',0,256]];
       $('manualBox').open=$('manualOn').checked=!!opts.manual;
@@ -196,6 +190,7 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
             type.value='output';img.src=r.preview;scale();
             status.textContent=r.variant+' · 临时预览，未补偿纹理。请重新试算后应用';
             $('evaluation').textContent='正在预览修改后的参数，重新试算可更新评分。';
+            $('metricValues').textContent='等待试算';
             $('locate').disabled=true;
             for(const b of $('variants').children)b.classList.remove('chosen');
           }catch(e){if(!closed&&n===seq)status.textContent=e.message;}
@@ -241,7 +236,13 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
           const fmt=x=>x==null?'—':x.toFixed(2);
           const shifts=v.structure.map(t=>t.offset).filter(Number.isFinite);
           const missing={color:'色差',gradient:'梯度',texture:'纹理',structure:'结构'};
+          const coverage=Math.round(v.coverage*100);
           $('evaluation').textContent=[
+            shown.startsWith('N')?'从原片提取颜色与细纹，保留补丁的大范围明暗变化。':'',
+            !v.changed?'没有实际变化':v.review?'请检查接缝与修复内容':'请确认修复效果',
+            coverage<60?'可评平滑边界仅 '+coverage+'%，无法自动评分。':'',
+          ].filter(Boolean).join('\n');
+          $('metricValues').textContent=[
             '过渡 '+width+' px · 改变 '+v.changed.toLocaleString()+' 像素',
             '可评平滑边界 '+Math.round(100*v.coverage)+'% · 综合代价 '+fmt(v.score),
             '分段 ΔE00 P95　左 '+fmt(v.sides.left)+' / 右 '+fmt(v.sides.right),
@@ -254,6 +255,7 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
           $('locate').disabled=!v.worst.length||type.value==='recommended';
           status.textContent=type.value==='ref'?'蓝色可写 · 绿色参考 · 橙色保护':type.value==='heat'?'亮色表示边界附近变化大，热图不会写入照片。':'已限制在授权区内 · '+key+' · 请检查边缘与修复内容';
           if(type.value==='recommended')status.textContent='推荐候选 '+shown+' · 点击右侧候选可切换';
+          if(type.value==='output'&&key.startsWith('N'))status.textContent='原片材质 · 适用于连续墙面去投影，请核对两端和明暗变化';
           if(type.value==='edges')status.textContent='红色为底图边缘，青色为候选边缘，白色为重合处';
           apply.disabled=dirty||!v.changed||type.value!=='output';
           if(type.value!=='output') status.textContent+=' · 切回当前融合后应用';
@@ -298,7 +300,13 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
           $('retryWidth').value=rep.width;
           $('retryWidth').disabled=opts.mode==='poisson';
           if(rep.edge_risk && rep.width) $('evaluation').title='边缘变化较大，请检查原色残留';
-          key=rep.manual?(r.choices.F?'F':'M'):rep.best||(rep.edge_risk && r.choices.H?'H':'A');if(!r.choices[key])key=Object.keys(r.choices)[0];
+          const grain=r.choices['N+']?.noise_ratio;
+          const material=grain>=.8&&grain<=1.25?'N+':'N';
+          const automatic=r.choices.N?material:rep.best||(rep.edge_risk&&r.choices.H?'H':'A');
+          key=rep.manual?(r.choices.F?'F':'M'):automatic;
+          if(restore&&r.choices[restore])key=restore;
+          restore=null;
+          if(!r.choices[key])key=Object.keys(r.choices)[0];
           for(const [k,v] of Object.entries(r.choices)) {
             const b=document.createElement('button');
             b.className='btn ghost'; b.dataset.key=k;

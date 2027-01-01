@@ -7,9 +7,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import seams
+from . import seams, surface
 
-VERSION = "fusion-2"
+VERSION = "fusion-3"
 TITLES = {"A": "向内羽化", "B": "分区校色", "C": "多尺度", "D": "泊松", "E": "亮度匹配"}
 MODES = {"smart": "ABCDE", "distance": "A", "multi": "C", "poisson": "D"}
 
@@ -583,6 +583,9 @@ def compare(
         warnings.append("可用内存较少，仅比较原分辨率普通候选")
     progress("分析边界、结构与纹理")
     sampling = seams.Boundary(base, src, m, ref, dist)
+    # Exposure correction discards all samples that disagree with the
+    # returned background. For material transfer the original is authoritative.
+    original_ref = ref
     # A returned, already blended patch can agree perfectly outside the mask
     # while still losing the actual correction if feathered a second time.
     perimeter = m & (dist <= 3)
@@ -633,12 +636,16 @@ def compare(
         transition = {
             "D": 0,
             "H": 0,
+            "N": 3,
             "M": [s[3] for s in sides],
             "F": [s[3] for s in sides],
             "K": max(2, min(8, width)),
             "R1": min(128, 1.5 * width),
             "R2": min(128, 2 * width),
         }.get(key.rstrip("+"), width)
+        if key.startswith("N"):
+            metrics["review"] = True
+            metrics["reasons"].append("按邻近原片估计墙面颜色，请检查投影残留和转角")
         if key.startswith("F"):
             metrics["review"] = True
             metrics["reasons"].append("墙面延展涉及材质判断，请人工确认")
@@ -658,6 +665,11 @@ def compare(
             and (opts.get("grainMatch") or opts.get("sharpMatch"))
         ):
             alt, _ratio = texture(base, out, sampling.texture_ref, weight, opts, origin)
+            # A zero texture weight inside a completed correction must preserve
+            # that correction, not restore the original cast at the perimeter.
+            if alt is not out:
+                preserve = m & (weight == 0)
+                alt[preserve] = out[preserve]
             if not np.array_equal(alt, out):
                 check()
                 record(key + "+", title + " · 质感", alt)
@@ -665,6 +677,31 @@ def compare(
     def blend(a, weight):
         return encode(linear(base) + (linear(a) - linear(base)) * weight[..., None])
 
+    anchors = {}
+    if (
+        not limited
+        and mode == "smart"
+        and edge_risk
+        and not aligned
+        and opts.get("light", True)
+        and opts.get("tint", True)
+        and np.array_equal(m, mask)
+    ):
+        check()
+        if "fill" not in cache:
+            cache["fill"] = surface_fill(src, m)
+        if cache["fill"] is not None:
+            progress("核对墙面原色与细纹")
+            if "natural" not in cache:
+                cache["natural"] = surface.recover(
+                    base, cache["fill"][0], m, dist, original_ref
+                )
+            if cache["natural"] is not None:
+                natural, anchors = cache["natural"]
+                # Even when grain matching is enabled, leave original, compatible
+                # colours alone. Texture correction ramps up inside the repair.
+                weight = _ramp((dist - 1) / 3) * m * np.any(natural != base, axis=2)
+                evaluate("N", "原片材质", natural.copy(), weight.astype(np.float32))
     if not limited and width and mode == "smart" and edge_risk:
         evaluate("H", "不再羽化", src.copy(), m.astype(np.float32))
     extended = 0
@@ -778,6 +815,7 @@ def compare(
             "texture_samples": int(sampling.texture_ref.sum()),
             "manual": manual and not limited,
             "surface_pixels": extended,
+            "material_reference": anchors,
             "edge_risk": edge_risk,
             "aligned_reference": aligned,
             "options": opts,

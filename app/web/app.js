@@ -964,12 +964,22 @@
         meta.appendChild(tag);
       }
       const qa = qaMap[item.id];
+      const fusion = item.transform?.fusion;
+      if(item.transform?.tool?.startsWith('Adobe') && item.enabled && item.id===S.result?.image?.edit_id && S.result.mode_used==='local_patch'){
+        el.resultMode.textContent='Adobe 云端补丁';
+      }
       if (qa) {
         const qnode = document.createElement('span');
         const skip = qa.flag === 'skip';
         qnode.className = 'layer-qa' + (!skip && qa.flag === 'check' ? ' warn' : '');
         if (skip) {
           qnode.textContent = '已关闭';
+        } else if(fusion?.metrics && !item.needs_review) {
+          const v=fusion.metrics;
+          const coverage=Math.round(v.coverage*100);
+          qnode.classList.toggle('warn',v.review||qa.flag==='check');
+          qnode.textContent=[fusion.candidate, v.review||qa.flag==='check'?'需复核':'已融合','可评边界 '+coverage+'%'].join(' · ');
+          qnode.title=[...(v.reasons||[]),'图层整体检查　接缝 '+(qa.seam_delta?.toFixed(2)??'—')+'　纹理 '+(qa.noise_ratio?.toFixed(2)??'—')].join('\n');
         } else {
           const seam = typeof qa.seam_delta === 'number' ? qa.seam_delta.toFixed(2) : '—';
           const noise = typeof qa.noise_ratio === 'number' ? qa.noise_ratio.toFixed(2) : '—';
@@ -1636,7 +1646,6 @@
 
     el.btnPick.addEventListener('click', (e) => { e.stopPropagation(); pickImage(); });
     el.dropCard.addEventListener('click', pickImage);
-    el.dropCard.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickImage(); } });
     el.btnReselect.addEventListener('click', pickImage);
 
     el.stage.addEventListener('dragover', (e) => { e.preventDefault(); el.stage.classList.add('dragover'); });

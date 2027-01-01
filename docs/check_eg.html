@@ -26,7 +26,7 @@
     <option value="原色P3仅修灯带">原色 P3 修正版</option>
     <option value="仅灯带修复">中间稿（缺少 ICC）</option>
   </select>
-  <button data-scale="-1">全图</button><button data-scale="0">适应宽度</button>
+  <button data-scale="-1">全图</button><button data-scale="0">适应窗口</button>
   <button data-scale="1">100%</button>
   <button data-scale="2">200%</button>
   <button id="before">全看原图</button><button id="after">全看右图</button>
@@ -55,7 +55,8 @@ function reveal(value) {
 }
 function layout() {
   const [width,height,x,y] = scale===-1 ? [5314,3017,0,0] : [1200,740,3300,2277];
-  const s = scale===-1 ? Math.min(el('frame').clientWidth/width,innerHeight*.70/height) : scale || el('frame').clientWidth/width;
+  const usableHeight = Math.min(innerHeight*.70,Math.max(220,innerHeight-el('frame').offsetTop-88));
+  const s = scale > 0 ? scale : Math.min(el('frame').clientWidth/width, usableHeight/height);
   Object.assign(el('view').style, {width: width*s+'px', height: height*s+'px'});
   el('view').classList.toggle('zoomed', width*s > el('frame').clientWidth);
   for (const image of document.querySelectorAll('img')) {

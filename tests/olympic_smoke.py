@@ -48,6 +48,8 @@ def main():
     def rpc(fn, args):
         if fn.startswith("_") or "film" in fn:
             raise AssertionError(fn)
+        if fn == "pick_image":
+            return api.load_image_path(str(SOURCE))
         if fn == "export_image":
             reply = api.export_image_path(
                 args[0], str(folder / "master.png"), *args[1:]
@@ -82,16 +84,16 @@ def main():
         )
         pg.goto((ROOT / "app/web/index.html").as_uri())
         pg.wait_for_function("window.__lrBridge==='real'")
-        pg.wait_for_function(
-            "document.querySelector('#openExample').innerText.includes('奥体')"
-        )
+        pg.wait_for_selector("#btnPick")
+        assert not pg.locator("#openExample, #cover, #stageEmpty img").count()
+        assert not api.images
 
         def snap(n):
             pg.screenshot(path=str(folder / (n + ".png")))
 
         try:
             snap("home")
-            pg.click("#openExample")
+            pg.click("#btnPick")
             pg.fill(
                 "#descInput",
                 "仅去掉右下角弧形灯带蓝白投影，延续暖色墙面，不动建筑与其他灯光。",

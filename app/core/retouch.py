@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import sys
 import threading
 import uuid
 from pathlib import Path
@@ -47,26 +46,6 @@ def load_source(rec):
 
 
 class Retouch:
-    @safe
-    def example(self, preview=False):
-        base = Path(__file__).resolve().parents[2]
-        if getattr(sys, "frozen", False):
-            base = Path(sys.executable).resolve().parents[2]
-        src = base / "check_eg" / "微信图片_20260714223736_718_112.jpg"
-        if not src.is_file():
-            src = Path(getattr(sys, "_MEIPASS", base)) / "app/web/assets/sample.jpg"
-        if not preview:
-            return self.load_image_path(str(src))
-        with Image.open(src) as im:
-            im.thumbnail((1800, 1800))
-            return {
-                "ok": True,
-                "preview": imaging.to_preview_data_url(
-                    imaging._prepare_rgb_with_color(im)[0]
-                ),
-                "name": "杭州奥体中心" if src.parent.name == "check_eg" else "示例照片",
-            }
-
     def _authorized(self, iid, spec):
         spec = dict(spec)
         if self.limits.get(iid):
