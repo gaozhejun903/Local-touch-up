@@ -23,17 +23,6 @@ from .retouch import source_record
 
 PIPELINE = "codex_photoshop_agent_review"
 UNIFIED_MODE = "codex_photoshop"
-CONTENT_KEYWORDS = (
-    "补丁内容",
-    "内容错误",
-    "纹理",
-    "结构",
-    "几何",
-    "错位",
-    "重影",
-    "物体",
-    "材质",
-)
 
 
 class ReviewParseError(Exception):
@@ -156,7 +145,7 @@ def second_pass_params(first: dict) -> dict:
     next_width = min(128, max(width + 2, int(round(width * 2))))
     return {
         "feather_width": next_width,
-        "color_match": True,
+        "color_match": bool(first.get("color_match", False)),
         "blend_mode": str(first.get("blend_mode") or "normal"),
     }
 
@@ -383,17 +372,6 @@ def run_ai_review(
         }
 
 
-def _retry_mode(ai: dict) -> str:
-    if ai.get("available") and (not ai["requirements_met"] or ai["needs_regenerate"]):
-        return "regenerate_patch"
-    if not ai.get("available") or ai.get("smooth") is not False:
-        return "adjust_photoshop_params"
-    issue = str(ai.get("issue_type") or "")
-    if ai.get("needs_regenerate") or any(k in issue for k in CONTENT_KEYWORDS):
-        return "regenerate_patch"
-    return "adjust_photoshop_params"
-
-
 def _safe_work_dir(api: Any, job_id: str) -> Path:
     root = config.get_config_dir(getattr(api, "config_dir", None)) / "unified" / job_id
     root.mkdir(parents=True, exist_ok=True)
@@ -496,12 +474,11 @@ def run_unified_job(
             if round_no == 2:
                 progress(
                     "second_pass",
-                    {"regenerate_patch": "按 AI 意见重新生成补丁",
-                     "review_only": "评审服务未返回有效判断，重新评审原候选图",
-                     "adjust_photoshop_params": "调整 Photoshop 融合参数"}[retry_mode],
+                    {"regenerate_patch": "根据首轮反馈生成新补丁，再交给 Photoshop 融合",
+                     "review_only": "评审服务未返回有效判断，重新评审原候选图"}[retry_mode],
                     2,
                 )
-            if round_no == 1 or retry_mode == "regenerate_patch":
+            if retry_mode != "review_only":
                 message = (
                     "正在用 Codex 生成局部补丁…"
                     if round_no == 1
@@ -513,7 +490,9 @@ def run_unified_job(
                     extra = last_suggestion.strip() or "重新生成补丁内容，使其与周边纹理、结构、颜色和光照自然衔接。"
                     prompt_instruction = (
                         instruction
-                        + "\n\n二次处理补充要求（仍必须遵守原保护约束，只改蒙版内）："
+                        + "\n\n二次处理补充要求（仍必须遵守原保护约束，只改蒙版内）。"
+                        "根据以下反馈重新生成局部补丁，沿用原图的光线方向，"
+                        "让补丁边缘的明暗、颜色和颗粒自然接上邻近区域。"
                         + extra
                     )
                 current_patch = _generate_patch(
@@ -650,10 +629,14 @@ def run_unified_job(
             final_round = round_record
             final_fused = fused
             if not passed and round_no == 1:
-                retry_mode = _retry_mode(ai)
-                if not ai["available"] and local_smooth:
-                    retry_mode = "review_only"
-                last_suggestion = "；".join(reasons)
+                retry_mode = "review_only" if not ai["available"] and local_smooth else "regenerate_patch"
+                feedback = list(local["reasons"])
+                if ai["available"]:
+                    if not ai_passed:
+                        feedback.append(ai["issue_type"])
+                    if ai["suggestion"]:
+                        feedback.append(ai["suggestion"])
+                last_suggestion = "。".join(feedback)
                 round_record["retry_mode"] = retry_mode
             (round_dir / "review.json").write_text(
                 json.dumps(_jsonable(round_record), ensure_ascii=False, indent=2), encoding="utf-8"

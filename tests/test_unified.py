@@ -246,7 +246,7 @@ class UnifiedFlowTests(unittest.TestCase):
         self.assertTrue(reply["ok"], reply.get("error"))
         self.assertEqual([call["params"]["light_shadow"] for call in self.fuser.calls], [True, True])
 
-    def test_first_unsmooth_triggers_second_pass_params_and_passes(self):
+    def test_seam_retry_generates_new_patch_before_fusion(self):
         self.reviewer = FakeReviewer([BAD_FUSION, OK])
         self.api.reviewer = self.reviewer
         reply = self.replace()
@@ -257,20 +257,21 @@ class UnifiedFlowTests(unittest.TestCase):
         self.assertEqual(len(verification["rounds"]), 2)
         first, second = verification["rounds"]
         self.assertFalse(first["passed"])
-        self.assertEqual(first["retry_mode"], "adjust_photoshop_params")
+        self.assertEqual(first["retry_mode"], "regenerate_patch")
         self.assertTrue(second["passed"])
-        # 本轮复用同一份补丁，只调整 Photoshop 融合参数
-        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(len(self.provider.calls), 2)
+        self.assertIn(BAD_FUSION["issue_type"], self.provider.calls[1]["instruction"])
         self.assertEqual(len(self.fuser.calls), 2)
+        self.assertNotEqual(self.fuser.calls[0]["patch_sha"], self.fuser.calls[1]["patch_sha"])
         self.assertTrue(first["photoshop"]["params"]["color_match"] is False)
-        self.assertTrue(second["photoshop"]["params"]["color_match"] is True)
+        self.assertFalse(second["photoshop"]["params"]["color_match"])
         self.assertGreater(
             second["photoshop"]["params"]["feather_width"],
             first["photoshop"]["params"]["feather_width"],
         )
-        self.assertTrue(second["patch"]["reused"])
-        self.assertEqual(second["patch"]["reused_from_round"], 1)
-        self.assertEqual(second["patch"]["patch_path"], first["patch"]["patch_path"])
+        self.assertFalse(second["patch"]["reused"])
+        self.assertIsNone(second["patch"]["reused_from_round"])
+        self.assertIn("round2-codex-patch.png", second["patch"]["patch_path"])
         self.assertTrue(verification["rounds"][1]["local"]["smooth"])
         self.assertTrue(Path(verification["rounds"][1]["photoshop"]["output"]).is_file())
         self.assertIn("第 2 轮", reply["result"]["note"])
@@ -280,7 +281,7 @@ class UnifiedFlowTests(unittest.TestCase):
     def test_content_issue_regenerates_patch_once_then_passes(self):
         self.reviewer = FakeReviewer([BAD_CONTENT, OK])
         self.api.reviewer = self.reviewer
-        reply = self.replace()
+        reply = self.replace({"feather_width": 10, "color_match": True})
         self.assertTrue(reply["ok"], reply.get("error"))
         verification = reply["result"]["verification"]
         self.assertTrue(verification["passed"])
@@ -312,7 +313,18 @@ class UnifiedFlowTests(unittest.TestCase):
         self.assertFalse(first["local"]["smooth"])
         self.assertFalse(first["passed"])
         self.assertTrue(second["passed"])
-        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(len(self.provider.calls), 2)
+        self.assertIn(first["local"]["reasons"][0], self.provider.calls[1]["instruction"])
+
+    def test_regeneration_failure_does_not_fuse_old_patch_again(self):
+        self.provider.fail_calls.add(1)
+        self.api.reviewer = FakeReviewer([BAD_FUSION, OK])
+        reply = self.replace()
+        self.assertFalse(reply["ok"])
+        self.assertEqual(len(self.provider.calls), 2)
+        self.assertEqual(len(self.fuser.calls), 1)
+        self.assertEqual(len(self.api.reviewer.calls), 1)
+        self.assertFalse(self.api.edits)
 
     def test_second_pass_still_unsmooth_returns_completed_needs_manual_review(self):
         self.fuser = FakeFuser(bad_rounds={1, 2})
@@ -423,7 +435,8 @@ class UnifiedFlowTests(unittest.TestCase):
         self.api.reviewer = FakeReviewer([ProviderError("超时"), OK])
         v = self.replace()["result"]["verification"]
         self.assertTrue(v["passed"])
-        self.assertEqual(v["rounds"][0]["retry_mode"], "adjust_photoshop_params")
+        self.assertEqual(v["rounds"][0]["retry_mode"], "regenerate_patch")
+        self.assertEqual(len(self.provider.calls), 2)
         self.assertEqual(len(self.api.photoshop_fuser.calls), 2)
 
     def test_cancel_after_review_does_not_retry_or_commit(self):

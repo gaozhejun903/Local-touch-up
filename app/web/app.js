@@ -576,7 +576,10 @@
       const mode = !ps.light_shadow ? '常规融合' : regions > 0
         ? '浅色背景去阴影已应用于 ' + regions + ' 个区域'
         : '补丁不符合浅色去阴影条件，使用常规融合';
-      const param = 'Photoshop · ' + mode + ' · 基础羽化 ' + (ps.feather_width != null ? ps.feather_width : '—') + ' px · 颜色匹配 ' + (ps.color_match ? '开' : '关');
+      const reviewOnly = r.round === 2 && v.rounds[0].retry_mode === 'review_only';
+      const source = !r.patch ? '补丁' : r.patch.reused ? '沿用已有补丁' : 'AI 生成新补丁';
+      const param = reviewOnly ? '复评首轮候选图，未重新修图' :
+        source + ' → Photoshop · ' + mode + ' · 基础羽化 ' + (ps.feather_width != null ? ps.feather_width : '—') + ' px · 颜色匹配 ' + (ps.color_match ? '开' : '关');
       const decision = r.passed ? '本轮通过' : '本轮未通过';
       li.textContent = round + '：' + param + ' · ' + local + ' · ' + ai + ' · ' + decision;
       el.unifiedRounds.appendChild(li);

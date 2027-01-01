@@ -37,7 +37,7 @@ $py = ".\.venv313\Scripts\python.exe"
 1. **Codex 生成本地局部补丁**　通过本机 Codex CLI 生成局部补丁 PNG，保存到 `runtime/unified/<任务>/roundN-codex-patch.png`；原图只读，不会覆盖或使用缩略图做底图。
 2. **本机 Photoshop 自动融合**　`app/core/photoshop.py` 通过独立工作进程和 win32com 调用 Photoshop（ProgID `Photoshop.Application`），把补丁按蒙版融合进基准图并导出 PNG，不依赖用户手动操作 Photoshop，也不会用 Photoshop 覆盖原图。若 Photoshop 调用超时会返回中文可操作错误。
 3. **AI 评审**　按原始修图要求核对目标和保留内容，独立判断接缝。AI 与本地检查同时通过才标记合格。
-4. **复评**　首次未通过时重新生成补丁或调整融合。若仅评审服务出错，复评同一张候选图。最多评审两轮，未获通过的版本标记为待复核。
+4. **复评**　需要修图时，Codex 先根据反馈生成新补丁，再由 Photoshop 融合。若仅评审服务出错，复评同一张候选图。最多评审两轮，未获通过的版本标记为待复核。
 
 前置条件：本机安装 Adobe Photoshop 2023 且 COM 接口 `Photoshop.Application` 已注册，当前 Python 环境已安装 `pywin32`（见 `requirements.txt`）。界面确认页会显示 Photoshop 检测状态。完整判定规则、记录字段与测试说明见[统一补丁替换流程](docs/unified_patch_flow.md)。
 
