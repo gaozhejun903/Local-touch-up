@@ -1,10 +1,8 @@
 .studio-row { display:flex;flex-wrap:wrap;align-items:center;gap:8px }
 .studio-row>* { flex:1;min-width:0 }
 .studio-row .btn.small { padding:0 10px;white-space:nowrap;font-size:12px }
-#localPatch, #workbench { font-size:13px }
-#localPatch summary, #workbench summary { cursor:pointer;font-weight:600;line-height:32px }
-#patchThumb { max-width:100%;max-height:125px;object-fit:contain;border-radius:10px }
-#patchFields label { display:block;margin-top:5px }
+#workbench { font-size:13px }
+#workbench summary { cursor:pointer;font-weight:600;line-height:32px }
 #workbench { width:min(1210px,95vw);height:min(840px,93vh);max-width:96vw;max-height:96vh;
   border:1px solid #fffd;border-radius:24px;padding:20px 24px;background:#f6f7fb;color:var(--text);
   box-shadow:0 22px 110px #172b4e44;overflow:hidden }
@@ -24,15 +22,10 @@
 #knobs label { display:block;margin:10px 0 16px }
 #knobs input[type=checkbox] { float:right }
 #workbench p { margin:0;overflow-wrap:anywhere }
-#workbench input[type=number], #localPatch input[type=number] { display:block;width:100%;padding:7px 10px;border:1px solid #d5dce7;border-radius:8px }
+#workbench input[type=number] { display:block;width:100%;padding:7px 10px;border:1px solid #d5dce7;border-radius:8px }
 #budgets { display:grid;grid-template-columns:1fr 1fr;gap:8px }
 #budgets label:last-child { grid-column:1/-1 }
-#stocks { overflow:auto;max-height:170px;scrollbar-width:thin;background:white;border:1px solid #d5dce7;border-radius:14px }
-#stocks button { background:none;border:0;width:100%;text-align:left;font-size:12px;cursor:pointer;padding:8px 10px;color:inherit }
-#stocks button:hover { background:#faf4ec }
-#stocks i { display:inline-block;width:11px;height:11px;margin-right:9px;border-radius:100% }
-#stocks button.chosen, .btn.chosen { background:#ffe6cd;color:#733605 }
-.film-apply { background:#f2a45c;color:#482309 }
+.btn.chosen { background:#ffe6cd;color:#733605 }
 .workcanvas { overflow:hidden;background:#16191e;border-radius:16px;display:grid;place-items:center;min-height:0;position:relative }
 .workcanvas>img { width:100%;height:100%;object-fit:contain;position:absolute }
 #scene { position:relative;width:100%;height:100%;display:grid;place-items:center;min-height:0 }
@@ -45,3 +38,14 @@
 #sampleList { display:grid;grid-template-columns:1fr 1fr;gap:6px }
 #tileInfo { font:12px/1.7 var(--mono);color:#53647e }
 #approval { padding:12px;background:#fff2de;border-radius:12px }
+.unified-flow { margin:10px 0;padding:12px 14px;border:1px solid #dbe4f2;border-radius:10px;background:#f7faff }
+.unified-flow ol { margin:6px 0 8px;padding-left:20px;color:#43536b;font-size:13px;line-height:1.75 }
+.unified-flow .warn, .hint.warn { color:#9a5b00 }
+.unified-steps { margin:14px 0 10px;padding:0;list-style:none;display:grid;gap:7px;font-size:13px;color:#6b7a90 }
+.unified-steps li { padding:7px 10px;border:1px solid #dbe4f2;border-radius:8px;background:#f7faff }
+.unified-steps li.active { border-color:var(--accent);color:var(--accent);background:#eaf3ff;font-weight:600 }
+.unified-steps li.done { color:#276749;border-color:#b9e2cd;background:#f0fbf5 }
+.unified-result { margin:12px 0;padding:12px 14px;border:1px solid #b9e2cd;border-radius:10px;background:#f0fbf5 }
+.unified-result.failed { border-color:#f0c48a;background:#fff7e8 }
+.unified-rounds { margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.7;color:#43536b }
+.unified-rounds li { margin:4px 0;overflow-wrap:anywhere }

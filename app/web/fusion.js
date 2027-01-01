@@ -1,42 +1,11 @@
 /* A preview holds a frozen source and never enters history until Apply. */
-window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatch,clearPatch}) {
+window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult}) {
   const $ = id => document.getElementById(id);
-  const route=$('route'), mode=$('blendMode'), direct=$('direct');
-  const controls=['align','partition','light','tint','grainMatch','sharpMatch'];
   const dialog=document.createElement('dialog');
   dialog.className='fusion';
   document.body.append(dialog);
-  function sync() {
-    const ps=route.value==='adobe', cloud=route.value==='cloud', file=route.value==='file', copy=file&&direct.checked;
-    $('cloudPanel').hidden=!cloud;
-    $('localPatch').hidden=!(file||ps);
-    $('psPanel').hidden=!ps;
-    $('patchIn').textContent=ps?'导入返回的 PNG':'选择补丁';
-    direct.parentElement.hidden=!file;
-    for(const k of ['fitPatch','dx','dy','scale','blur']) {
-      $(k).disabled=copy||ps;
-      $(k).parentElement.hidden=ps;
-    }
-    $('instrInput').hidden=file;
-    document.querySelector('[for=instrInput]').hidden=file;
-    mode.hidden=document.querySelector('[for=blendMode]').hidden=copy;
-    mode.querySelector('[value=legacy]').disabled=ps||cloud;
-    if((ps||cloud) && mode.value==='legacy') mode.value='smart';
-    $('legacyControls').hidden=copy||mode.value!=='legacy';
-    $('tune').hidden=copy||mode.value==='legacy';
-    for(const k of ['partition','tint','light']) $(k).disabled=!['smart','multi'].includes(mode.value);
-    $('edgePx').disabled=mode.value==='poisson';
-    $('routeInfo').textContent=cloud?'仅在确认发送后联网，取消不会自动重试。':copy?'直接复制原生像素，不做羽化或调色。':ps||file?'仅使用导入文件，不调用模型。':'将裁片、蒙版与指令发给 Codex。';
-    $('btnGenerate').textContent=cloud?'云端生成并预览':copy?'直接替换':mode.value==='legacy'?'开始修复':ps||file?'预览融合':'生成并预览';
-  }
-  route.onchange=()=>{clearPatch();sync();};
-  mode.onchange=direct.onchange=sync;
-  function setRoute(value) {
-    route.value=value;
-    direct.checked=false;
-    $('psPath').textContent='';
-    $('revealPS').hidden=true;
-    sync();
+  function defaultOptions() {
+    return {mode:'smart',width:null,align:true,partition:true,light:true,tint:true,grainMatch:false,sharpMatch:false};
   }
   $('launchRepair').onclick=()=>$('btnPick').click();
   if(!S.mock && S.api.example) setTimeout(()=>call('example',true).then(r=>{
@@ -47,83 +16,9 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
     const r=S.mock?await call('pick_image'):await call('example',false);
     applyImage(r.image);
   });
-  bind('sendPS',async()=>{
-    if(!$('instrInput').value.trim()) throw Error('请先填写给 Photoshop 的修复指令');
-    const r=await call('prepare_ps',S.baseId,{...S.maskSpec,limit:S.hintBox},$('instrInput').value.trim());
-    clearPatch();
-    sync();
-    $('psPath').textContent=r.size.join(' × ')+' px · '+r.path;
-    $('revealPS').hidden=false;
-  });
-  bind('revealPS',()=>call('show_ps_folder'));
-  bind('cloudTest',async()=>{
-    $('cloudInfo').textContent='正在检测 Adobe 连接…';
-    try { $('cloudInfo').textContent=(await call('adobe_status')).detail; }
-    catch(e){$('cloudInfo').textContent=e.message;}
-  });
-  async function cloud(iid,spec,instruction){
-    const job=await call('adobe_prepare',iid,spec,instruction);
-    const panel=document.createElement('dialog');
-    panel.className='remote-dialog';
-    document.body.append(panel);
-    panel.innerHTML='<h2>Adobe 云端生成</h2><p></p><footer><button class="btn ghost" id="remoteStop">取消</button><button class="btn primary" id="remoteSend">确认发送</button></footer>';
-    const note=panel.querySelector('p'), send=$('remoteSend'), stop=$('remoteStop');
-    const message=txt=>{note.textContent=txt;};
-    const ask=(txt,label)=>new Promise(resolve=>{
-      message(txt);send.textContent=label;send.hidden=false;stop.textContent='取消';
-      send.onclick=()=>resolve(true);stop.onclick=()=>resolve(false);
-      panel.oncancel=e=>{e.preventDefault();resolve(false);};
-    });
-    async function confirmProfile(result){
-      if(!result.tagged && !await ask('Adobe 回传的 '+result.size.join(' × ')+' PNG 未嵌入 ICC。参考裁片为 sRGB。是否按 sRGB 解释这份补丁？原片仍保留原始色彩配置。','按 sRGB 预览'))return null;
-      return {photoshop:true,token:result.token,assume_srgb:!result.tagged};
-    }
-    let timer,busy=false,stopped=false;
-    panel.showModal();
-    try {
-      if(job.previous){
-        const extra=document.createElement('button');
-        extra.className='btn ghost';
-        extra.id='remoteNew';
-        extra.textContent='重新生成…';
-        send.before(extra);
-        const answer=await Promise.race([
-          ask('同一张照片、同一选区和指令已有回传素材。可离线复用，重新生成会再次请求 Adobe。','复用回传'),
-          new Promise(resolve=>{extra.onclick=()=>resolve('new');})
-        ]);
-        extra.remove();
-        if(!answer)return null;
-        if(answer===true)return await confirmProfile(job.previous);
-      }
-      if(!await ask('将参考裁片（'+job.size.join(' × ')+' px）和修复指令发送至 Adobe。裁片包含选区外的环境，会保存到 Adobe 云端。仅 '+job.pixels.toLocaleString()+' 个授权像素可写。可能消耗 Adobe 额度。','确认发送'))return null;
-      send.hidden=true;stop.textContent='停止等待';busy=true;
-      message('正在连接 Adobe…');
-      stop.onclick=()=>{stopped=true;stop.disabled=true;message('已请求取消，云端已收到的任务可能继续执行。');call('adobe_stop',job.job_id).catch(()=>{});};
-      panel.oncancel=e=>{e.preventDefault();stop.click();};
-      timer=setInterval(async()=>{
-        try{const r=await call('adobe_status',job.job_id);if(busy&&!stopped&&r.detail)message(r.detail);}catch{}
-      },1500);
-      const r=await call('adobe_run',job.job_id);
-      busy=false;
-      $('cloudInfo').textContent='回传文件已另存至 '+r.path;
-      if(stopped)return null;
-      return await confirmProfile(r);
-    } catch(e){
-      if(!stopped){$('cloudInfo').textContent=e.message;throw e;}
-      return null;
-    } finally{
-      busy=false;clearInterval(timer);
-      panel.close();panel.remove();
-      await call('adobe_stop',job.job_id).catch(()=>{});
-    }
-  }
-  function options() {
-    return {mode:mode.value,width:$('edgePx').value===''?null:+$('edgePx').value,
-      ...Object.fromEntries(controls.map(k=>[k,$(k).checked]))};
-  }
   async function preview(iid,spec,description,instruction,edit=null) {
     if(dialog.open) throw Error('已有预览正在处理');
-    let opts=edit?.transform?.fusion?.options||options();
+    let opts=edit?.transform?.fusion?.options||defaultOptions();
     if(opts.mode==='legacy') opts={...opts,mode:'smart'};
     const start=await call('fusion_start',iid,spec,description,instruction,opts,edit?.id||null);
     const id=start.task_id;
@@ -338,6 +233,5 @@ window.setupFusion = function({S,call,bind,toast,applyImage,acceptResult,getPatc
       if(r) await acceptResult(r.result);
     }catch(e){toast(e.message,'error');}
   }
-  sync();
-  return {sync,setRoute,preview,reblend,cloud};
+  return {preview,reblend};
 };

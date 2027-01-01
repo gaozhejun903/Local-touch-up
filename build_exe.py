@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -53,13 +52,10 @@ def build(dry: bool = False) -> int:
         return 2
     if not os.path.isfile(ICON_PATH):
         make_icon()
-    command = [sys.executable, "scripts/fetch_film_engine.py"]
     args = ["--noconfirm", "--clean", "LocalRetouch.spec"]
     if dry:
         print("PyInstaller", *args)
         return 0
-    if subprocess.call(command + ["--check"], cwd=ROOT):
-        subprocess.check_call(command, cwd=ROOT)
     # 部分 Windows 安装把主程序重命名为 python313.exe。
     if not os.path.isfile(getattr(sys, "_base_executable", sys.executable)):
         sys._base_executable = sys.executable

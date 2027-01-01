@@ -55,14 +55,6 @@ def run(mode, folder):
             flush=True,
         )
         result = ok(api.photo_finish(job["task_id"], "B"))
-    elif mode == "film":
-        if not api.film_status()["available"]:
-            return api.film_status()
-        result = ok(
-            api.apply_film(
-                iid, "kodak_portra_400", "kodak_portra_endura", 0.65, 0, False, False
-            )
-        )
     else:
         raise ValueError(mode)
     oid = result["result"]["image"]["id"]
@@ -80,9 +72,7 @@ def run(mode, folder):
         np.testing.assert_array_equal(
             restored.raw[reopened["result"]["image"]["id"]], dst
         )
-    allowed = (
-        mask if mode == "patch" else ~mask if mode == "denoise" else np.ones_like(mask)
-    )
+    allowed = mask if mode == "patch" else ~mask
     report = measure(src, dst, allowed)
     if report["outside"] or not report["inside"]:
         raise RuntimeError(str(report))
@@ -96,7 +86,7 @@ if __name__ == "__main__":
     print(folder, flush=True)
     before = digest(SOURCE)
     reports = {}
-    for mode in sys.argv[1:] or ["patch", "denoise", "film"]:
+    for mode in sys.argv[1:] or ["patch", "denoise"]:
         reports[mode] = run(mode, folder)
         print(mode, reports[mode], flush=True)
         if digest(SOURCE) != before:
@@ -114,7 +104,6 @@ if __name__ == "__main__":
                 for k, name in [
                     ("patch", "直接补丁"),
                     ("denoise", "降噪与锐化 B"),
-                    ("film", "胶片 65%"),
                 ]
                 if "seconds" in reports.get(k, {})
             },

@@ -131,7 +131,7 @@
           <p class="muted">拖入原片，或选择下方入口。每次修改都另存为新版本。</p>
         </header>
         <div class="launcher">
-          <button id="launchRepair"><svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5M8 12h8m-4-4v8"/></svg><span>局部修复<small>选区 · 智能融合 · Photoshop 回贴</small></span></button>
+          <button id="launchRepair"><svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5M8 12h8m-4-4v8"/></svg><span>局部修复<small>选区 · 补丁替换 · 自动核验</small></span></button>
           <button id="photoPick"><svg viewBox="0 0 24 24"><path d="M3 7h10m4 0h4M3 17h4m4 0h10"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg><span>摄影增强<small>降噪、纹理保留和选择性锐化</small></span></button>
           <button id="loadProject"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span>打开工程<small>继续编辑 .lrproj 图层与蒙版</small></span></button>
         </div>
@@ -146,7 +146,6 @@
         </header>
         <div class="studio-row">
           <button class="btn ghost small photo-tool">降噪与锐化</button>
-          <button class="btn ghost small film-tool">胶片模拟 · GPU</button>
         </div>
         <label class="field-label" for="descInput">问题描述</label>
         <textarea id="descInput" class="field" rows="4" placeholder="例如：右下角这块颜色溢出了，边缘发绿"></textarea>
@@ -157,7 +156,7 @@
         <p class="hint">Codex 分析会发送整图预览、描述和框选坐标。手动选区可离线使用。</p>
         <div class="panel-actions">
           <button class="btn primary full" id="btnAnalyze" type="button">用 Codex 定位选区</button>
-          <button class="btn ghost full" id="manualMask">手动选区 · Photoshop / 本地补丁</button>
+          <button class="btn ghost full" id="manualMask">手动选区 · 补丁替换</button>
           <button class="btn quiet full" id="exportCurrent">导出当前版本</button>
         </div>
       </div>
@@ -176,8 +175,8 @@
       <div class="insp-section" data-for="confirm">
         <header class="insp-head">
           <span class="kicker">第 3 步 / 共 4 步</span>
-          <h2 class="panel-title">选区与融合</h2>
-          <p class="muted">蓝色可写，橙色锁定。使用画笔调整边界。</p>
+          <h2 class="panel-title">选区与补丁替换</h2>
+          <p class="muted">蓝色可写，橙色锁定。用画笔或橡皮调整边界后，点击下方「开始补丁替换」。</p>
         </header>
         <div class="ai-card">
           <span class="tag" id="issueTag">色块溢出</span>
@@ -193,69 +192,22 @@
           <button class="btn quiet small" id="protectOff">取消保护区</button>
         </div>
         <p class="hint" id="maskInfo">白色可写，保护区白色不可写。多边形逐点点击，满三点自动闭合。</p>
-        <label class="field-label" for="route">补丁来源</label>
-        <select class="field" id="route">
-          <option value="codex">Codex · 生成局部补丁</option>
-          <option value="cloud">Adobe · 云端生成式编辑</option>
-          <option value="adobe">Adobe Photoshop · 裁片往返</option>
-          <option value="file">本地文件 · 导入补丁</option>
-        </select>
-        <div id="cloudPanel" hidden>
-          <p class="hint">通过 Codex 连接 Adobe 云端工具。发送参考裁片与指令，按本地蒙版合成。可能消耗生成额度。</p>
-          <button id="cloudTest" type="button" class="btn ghost small">检测连接</button>
-          <p id="cloudInfo" role="status" class="hint"></p>
-        </div>
-        <div id="psPanel" hidden>
-          <p class="hint">先导出参考裁片和蒙版，在 Adobe 中处理后导回原尺寸 PNG。允许最多 8 px 的边缘偏差，必须覆盖选区。应用不会自动上传。</p>
-          <button class="btn ghost full" id="sendPS">准备 Photoshop 素材</button>
-          <p id="psPath" class="hint"></p><button class="btn ghost small" id="revealPS" hidden>打开素材文件夹</button>
-        </div>
-        <div id="localPatch" hidden>
-          <button class="btn ghost small" id="patchIn">选择补丁</button>
-          <button class="btn quiet small" id="patchOff">取消补丁</button>
-          <div id="patchFields" hidden>
-            <img id="patchThumb" alt="补丁预览">
-            <p class="hint" id="patchInfo"></p>
-            <label><input type="checkbox" id="assume"> 确认未标记的补丁使用 sRGB</label>
-            <label><input type="checkbox" id="direct"> 原尺寸同 ICC，直接替换</label>
-            <label><input type="checkbox" id="fitPatch"> 对齐选区外接框</label>
-            <div class="studio-row"><label>横移 px<input type="number" id="dx" value="0"></label>
-            <label>纵移 px<input type="number" id="dy" value="0"></label></div>
-            <div class="studio-row"><label>缩放倍数<input type="number" id="scale" value="1" min=".05" step=".01"></label>
-            <label>柔化 px<input type="number" id="blur" value="0" min="0" max="12" step=".1"></label></div>
-          </div>
+        <div class="unified-flow" id="unifiedFlow">
+          <p class="field-label">统一补丁替换流程</p>
+          <ol>
+            <li>Codex 根据选区与指令生成本地局部补丁</li>
+            <li>本机 Photoshop 自动按蒙版融合补丁并导出</li>
+            <li>AI 对照指令检查修复效果、保留内容和接缝</li>
+            <li>最多评审两轮。首轮未通过时自动修正，复评未通过则标记为待复核</li>
+          </ol>
+          <p class="hint" id="psEnvInfo" role="status">正在检查本机 Photoshop…</p>
         </div>
         <label class="field-label" for="instrInput">修复指令</label>
-        <textarea id="instrInput" class="field mono-small" rows="3" spellcheck="false"></textarea>
-        <label class="field-label" for="blendMode">融合方式</label>
-        <select class="field" id="blendMode">
-          <option value="smart">智能融合 · 对比候选</option>
-          <option value="distance">普通羽化 · 向内过渡</option>
-          <option value="multi">多尺度 · 明暗与细节</option>
-          <option value="poisson">泊松 · 梯度融合</option>
-          <option value="legacy">兼容旧版 · 高斯羽化</option>
-        </select>
-        <details id="tune"><summary>高级参数</summary>
-          <label>向内过渡宽度（像素）<input id="edgePx" type="number" min="0" max="128" placeholder="自动"></label>
-          <label><input type="checkbox" id="align" checked> 自动配准</label>
-          <label><input type="checkbox" id="partition" checked> 分隔材质</label>
-          <label><input type="checkbox" id="light" checked> 匹配亮度</label>
-          <label><input type="checkbox" id="tint" checked> 匹配色度</label>
-          <label><input type="checkbox" id="grainMatch"> 匹配颗粒</label>
-          <label><input type="checkbox" id="sharpMatch"> 匹配锐度</label>
-        </details>
-        <div id="legacyControls">
-        <div class="control-row">
-          <label class="field-label" for="featherRange">边缘过渡</label>
-          <output class="mono" id="featherOut" for="featherRange">0.012</output>
-        </div>
-        <input type="range" id="featherRange" min="0" max="0.05" step="0.002" value="0.012">
-        <label class="toggle-row"><span>颜色匹配</span><input type="checkbox" id="chkColor" checked><span class="switch" aria-hidden="true"></span></label>
-        <label class="toggle-row"><span>泊松融合</span><input type="checkbox" id="chkPoisson"><span class="switch" aria-hidden="true"></span></label>
-        </div>
+        <textarea id="instrInput" class="field mono-small" rows="3" spellcheck="false" placeholder="例如，去除白色玻璃上的黑影，保留窗框和座椅反光。"></textarea>
+        <p class="muted">去除浅色背景上的阴影时，软件会逐块检查补丁，自动调整边缘过渡。</p>
         <div class="panel-actions">
-          <p class="hint" id="routeInfo"></p>
-          <button class="btn primary full" id="btnGenerate" type="button">开始修复</button>
+          <p class="hint" id="routeInfo">评审会发送修复前后局部图、对应蒙版、成片预览和修图要求。</p>
+          <button class="btn primary full" id="btnGenerate" type="button">开始补丁替换</button>
           <button class="btn ghost full" id="btnRedescribe" type="button">返回修改描述</button>
         </div>
       </div>
@@ -263,10 +215,19 @@
       <div class="insp-section" data-for="generating">
         <header class="insp-head">
           <span class="kicker">第 3 步 / 共 4 步</span>
-          <h2 class="panel-title">正在修复</h2>
-          <p class="muted">只重生成蒙版内的区域，并与周围衔接。</p>
+          <h2 class="panel-title">正在替换补丁</h2>
+          <p class="muted">只修改蒙版内的像素，蒙版外保持原样。请保持 Photoshop 可正常启动。</p>
         </header>
         <div class="progress" aria-hidden="true"><span></span></div>
+        <ol class="unified-steps" id="unifiedSteps">
+          <li data-stage="codex_patch">1. Codex 生成局部补丁</li>
+          <li data-stage="photoshop_fuse">2. 本机 Photoshop 融合</li>
+          <li data-stage="agent_review">3. AI 检查修图结果</li>
+          <li data-stage="second_pass">4. 必要时修正并复评</li>
+          <li data-stage="done">5. 完成与核验结果</li>
+        </ol>
+        <p class="hint" id="unifiedProgress" role="status">正在准备…</p>
+        <button class="btn ghost full" id="cancelPatchJob" type="button" disabled>停止修图</button>
       </div>
 
       <div class="insp-section" data-for="result">
@@ -279,9 +240,13 @@
           <p class="note" id="resultNote"></p>
           <div class="result-meta mono"><span id="resultMode"></span><span id="resultElapsed"></span></div>
         </div>
+        <div class="unified-result" id="unifiedResult" hidden>
+          <div class="result-meta"><strong id="unifiedVerdict"></strong></div>
+          <p class="hint" id="unifiedDetail"></p>
+          <ul class="unified-rounds" id="unifiedRounds"></ul>
+        </div>
         <div class="studio-row">
           <button class="btn ghost small photo-tool">降噪与锐化</button>
-          <button class="btn ghost small film-tool">胶片模拟 · GPU</button>
         </div>
         <div class="layers-block" id="layersBlock" hidden>
           <div class="control-row"><span class="field-label">修复图层</span><span class="muted layers-tip">关闭某层会从原图重新合成，不影响其他层</span></div>
@@ -316,7 +281,7 @@
         </button>
       </div>
       <p class="muted" id="cliInfo"></p>
-      <p class="hint">分析和重绘会通过本机 Codex CLI 向 ChatGPT 发送参考图和指令，并保存会话记录。局部补丁可离线使用。</p>
+      <p class="hint">分析、补丁生成与接缝核验会通过本机 Codex CLI 向 ChatGPT 发送参考图和指令，并保存会话记录。最终融合由本机 Photoshop 完成，原图不会被覆盖。</p>
       <div class="test-row">
         <button class="btn ghost" id="btnTest" type="button">检查登录</button>
         <span class="test-result" id="testResult"></span>

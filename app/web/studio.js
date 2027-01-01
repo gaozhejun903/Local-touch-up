@@ -1,4 +1,4 @@
-/* 原像素检查、独立摄影任务与离线胶片面板。 */
+/* 原像素检查与独立摄影任务。 */
 window.setupStudio = function (tools) {
   'use strict';
   const {S, el, toast, setState, commitUndo, applyImage, pushHistory, refreshEdits, redrawMask, onExport} = tools;
@@ -8,7 +8,7 @@ window.setupStudio = function (tools) {
   const dlg = document.createElement('dialog');
   dlg.id = 'workbench';
   document.body.append(dlg);
-  let task, timer, film, active, samples, trial, poll, session = 0, overlay, lastMask, patch;
+  let task, timer, active, samples, trial, poll, session = 0, overlay, lastMask;
   const say = text => { if ($('workNote')) $('workNote').textContent = text; };
   async function call(fn,...args) {
     if (!S.api[fn]) throw Error('当前环境不支持此功能');
@@ -35,8 +35,7 @@ window.setupStudio = function (tools) {
     session++;
     clearInterval(poll);
     if (task) call('photo_cancel',task).catch(()=>{});
-    if (film && !S.mock) call('cancel_film').catch(()=>{});
-    task = film = null;
+    task = null;
     delete dlg.dataset.state;
     dlg.close();
     dlg.replaceChildren();
@@ -67,7 +66,6 @@ window.setupStudio = function (tools) {
     pushHistory(result.image,result.label,parent.id);
     setState('result');
     await refreshEdits(result.image.id);
-    if(result.mode_used==='film_engine') toast('已应用 '+result.label,'ok');
   }
   bind('loadProject',async()=>{
     const r = await call('open_project');
@@ -107,11 +105,10 @@ window.setupStudio = function (tools) {
   bind('manualMask',async()=>{
     if (!S.mock) await call('confirm_limit',S.baseId,S.hintBox);
     commitUndo();
-    S.analysis = {issue_type:'手动选区',interpretation:'可直接导入已对齐的补丁，或填写指令调用图像服务。',repair_instruction:''};
+    S.analysis = {issue_type:'手动选区',interpretation:'请调整蓝色蒙版并填写修复指令；点击开始后自动由 Codex 生成局部补丁、本机 Photoshop 融合，并由 Agent 核验接缝。',repair_instruction:''};
     S.maskSpec = {bbox:S.hintBox,strokes:[],feather:.012};
     S.tool='rect';
     setState('confirm');
-    fusion.setRoute('adobe');
     $('instrInput').value=$('descInput').value;
   });
   bind('exportCurrent',onExport);
@@ -134,28 +131,6 @@ window.setupStudio = function (tools) {
     const m=await call('mask_details',S.baseId,{...S.maskSpec,limit:S.hintBox},true);
     toast('蒙版已保存，共 '+m.pixels+' 个像素','ok');
   });
-  function clearPatch() {
-    patch=null;
-    $('patchFields').hidden=true;
-    $('btnGenerate').textContent='开始修复';
-    $('assume').checked=false;
-  }
-  bind('patchOff',()=>{clearPatch();fusion.sync();});
-  bind('patchIn',async()=>{
-    const r = await call('choose_patch',S.baseId);
-    patch = {id:S.baseId,token:r.token};
-    $('dx').value=$('dy').value=$('blur').value='0';$('scale').value='1';$('fitPatch').checked=false;
-    $('patchFields').hidden=false;
-    $('patchThumb').src=r.preview;
-    $('patchInfo').textContent=r.size.join(' × ')+' · '+r.profile;
-    fusion.sync();
-    $('assume').checked=false;
-    $('assume').parentElement.hidden=r.tagged;
-  });
-  const patchOptions = ()=>patch?.id===S.baseId ? {
-    token:patch.token,photoshop:$('route').value==='adobe',dx:+$('dx').value,dy:+$('dy').value,scale:+$('scale').value,blur:+$('blur').value,
-    assume_srgb:$('assume').checked,fit:$('fitPatch').checked,direct:$('direct').checked
-  } : null;
   function draw(ctx,w,h) {
     const spec = S.maskSpec;
     $('polygon').classList.toggle('chosen',S.tool==='polygon');
@@ -194,96 +169,6 @@ window.setupStudio = function (tools) {
     select.replaceChildren(...entries.map(([id,label])=>new Option(label,id)));
     if(entries.some(([id])=>id===value)) select.value=value;
   }
-  const filmControls =
-    '<p id="engine"></p><fieldset id="filmControls" disabled>'+
-    '<label>胶片搜索<input class="field" id="findFilm" placeholder="输入名称或 ISO"></label>'+
-    '<select id="filmType" class="field"><option value="">全部类型</option><option value="negative">负片</option><option value="positive">反转片</option></select>'+
-    '<div id="stocks"></div><label>相纸<select class="field" id="paper"></select></label>'+
-    '<label>强度 <output id="strengthText"></output><input id="strength" type="range" min="0" max="100" value="100"></label>'+
-    '<label>曝光补偿 <output id="evText"></output><input id="ev" type="range" min="-2" max="2" step=".1" value="0"></label>'+
-    '<div class="studio-row"><label><input id="grain" type="checkbox" checked> 颗粒</label><label><input id="halo" type="checkbox" checked> 光晕</label></div>'+
-    '<button class="btn ghost" id="filmPreview">预览</button><button class="btn film-apply" id="filmApply">应用胶片模拟</button></fieldset>'+
-    '<p class="hint">胶片过程模型来自 spektrafilm / SpektraLab（GPL-3.0-or-later）</p>';
-  async function openFilm(unavailable=false) {
-    const n=open('胶片模拟','<img id="filmImage" alt="胶片预览">',filmControls);
-    film=true;
-    $('filmImage').src=active.preview;
-    $('engine').textContent='正在检查本地渲染引擎…';
-    const status = S.mock ? {available:!unavailable,device:'界面演示',reason:'未安装胶片引擎'} : await call('film_status');
-    if(session!==n)return;
-    dlg.dataset.state=status.available?"film_ready":"film_unavailable";
-    if(!status.available) {
-      $('engine').textContent=status.reason;
-      $('filmControls').hidden=true;
-      say('胶片模拟暂不可用，关闭后可继续局部修图。');
-      return;
-    }
-    const cat = S.mock ? {
-      films:['Kodak Portra 400','Kodak Gold 200','Kodak Tri-X 400','Kodak Vision3 500T','Fujifilm Velvia 50','Kodak Ektachrome 100','Kodak Portra 800','Ilford HP5 Plus']
-        .map((name,i)=>({name,id:String(i),iso:[400,200,400,500,50,100,800,400][i],
-           use:i===3?'cine':'still',type:[4,5].includes(i)?'positive':'negative',swatch:['#d8a27a','#ce773d','#66727a','#889588'][i%4]})),
-      papers:['Kodak Portra Endura','Kodak Supra Endura','Fuji Crystal Archive'].map((name,i)=>({name,id:String(i)})),
-      defaults:{film:'0',print:'0'}} : await call('list_film_stocks');
-    if(session!==n)return;
-    $('engine').textContent=status.device+' · '+cat.films.length+' 款胶片 / '+cat.papers.length+' 款相纸';
-    list($('paper'),cat.papers.map(s=>[s.id,s.name]),cat.defaults.print);
-    let stock=cat.defaults.film;
-    function renderList() {
-      const text=$('findFilm').value.toLowerCase();
-      const entries=cat.films.filter(f=>(!$('filmType').value||f.type===$('filmType').value) &&
-        (f.name+' '+f.iso).toLowerCase().includes(text));
-      $('stocks').replaceChildren();
-      for (const f of entries) {
-        const btn=document.createElement('button');
-        const dot=document.createElement('i');
-        dot.style.backgroundColor=f.swatch;
-        btn.append(dot,f.name+(f.iso?' · ISO '+f.iso:'')+(f.use==='cine'?' · 电影':''));
-        btn.classList.toggle('chosen',stock===f.id);
-        btn.onclick=()=>{
-          stock=f.id;
-          $('paper').value=f.targetPrint||cat.defaults.print;
-          renderList();update();
-        };
-        $('stocks').append(btn);
-      }
-    }
-    function update() {
-      $('strengthText').value=$('strength').value+'%';
-      $('evText').value=(+$('ev').value>=0?'+':'')+(+$('ev').value).toFixed(1)+' EV';
-      say(cat.films.find(f=>f.id===stock)?.name+' · 参数变化后请重新预览，应用时处理全图并保留父版本。');
-    }
-    const settings=()=>({film_stock:stock,print_stock:$('paper').value,strength:+$('strength').value/100,
-        exposure_ev:+$('ev').value,grain:$('grain').checked,halation:$('halo').checked});
-    $('filmControls').disabled=false;
-    $('findFilm').oninput=renderList;
-    $('filmType').onchange=renderList;
-    $('filmControls').oninput=update;
-    renderList();update();
-    for(const id of ['filmPreview','filmApply']) bind(id,async()=>{
-      const opts=settings();
-      if(!opts.strength) throw Error('强度不能为 0');
-      const controls=$('filmControls');
-      controls.disabled=true;
-      dlg.dataset.state='film_running';
-      $('filmApply').textContent='正在冲洗…';
-      say('正在本地渲染…');
-      try {
-        if(id==='filmPreview'){
-          const r=S.mock?{preview:active.preview,meta:{elapsed_ms:0}}:await call('preview_film',active.id,opts);
-          if(session===n) { $('filmImage').src=r.preview; say('预览完成 · '+r.meta.elapsed_ms+' ms'); }
-        } else {
-          const r=S.mock?{result:{image:{...active,id:'film_'+Date.now()},label:'胶片 1',mode_used:'film_engine',note:'胶片预览演示'}}:
-            await call('apply_film',active.id,stock,opts.print_stock,opts.strength,opts.exposure_ev,opts.grain,opts.halation);
-          await accept(r.result,n);
-        }
-      } finally {
-        controls.disabled=false;
-        if(session===n){dlg.dataset.state='film_ready';$('filmApply').textContent='应用胶片模拟';}
-      }
-    });
-  }
-  all('.film-tool').forEach(btn=>btn.onclick=()=>openFilm().catch(e=>say(e.message)));
-
   const controls = {
     sigma_multiplier:['亮度降噪',0,1.5,.8],chroma_strength:['色度降噪',0,1,.4],
     restore:['纹理回填',0,1,.6],sharpen_weight:['锐化权重',0,1,.8],
@@ -450,8 +335,8 @@ window.setupStudio = function (tools) {
   }
   all('.photo-tool').forEach(btn=>btn.onclick=()=>openPhoto().catch(e=>say(e.message)));
   bind('photoPick',async()=>{const r=await call('pick_image');applyImage(r.image);await openPhoto();});
-  const fusion=window.setupFusion({S,call,bind,toast,applyImage,clearPatch,acceptResult:result=>{
+  const fusion=window.setupFusion({S,call,bind,toast,applyImage,acceptResult:result=>{
     active=current();return accept(result,session);
   }});
-  return {draw,patchOptions,openFilm,clearPatch,fusion};
+  return {draw,fusion};
 };

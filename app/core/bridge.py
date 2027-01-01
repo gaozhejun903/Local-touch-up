@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import math
 import io
+import json
 import base64
-from . import guard, film
+import threading
+import uuid
+from . import guard
 from .optimizer import Photo
 from .workspace import Workspace
 from .retouch import Retouch, source_record
@@ -24,6 +27,7 @@ from PIL import Image
 from . import config as config_mod
 from . import imaging
 from . import policy
+from . import unified as unified_mod
 from .providers import ProviderError, get_provider
 
 VERSION = "0.1.0"
@@ -34,6 +38,7 @@ _NOTE_BY_MODE = {
     "local_patch": "已写入本地补丁，未上传照片",
     "demo_local": "本地修补（未调用模型）",
     "recomposite": "已按启用的修复图层重新合成",
+    "codex_photoshop": "已完成统一补丁替换（详见核验记录）",
 }
 
 _IMAGE_WILDCARDS = "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff"
@@ -96,7 +101,7 @@ def _fmt_extension(fmt: str) -> tuple[str, str]:
     raise ValueError(f"不支持的导出格式：{fmt}")
 
 
-class Api(Retouch, Workspace, Photo, film.FilmAPI):
+class Api(Retouch, Workspace, Photo):
     """pywebview JS API 实现。config_dir 为空时按环境变量或 D 盘运行目录解析。"""
 
     def __init__(self, config_dir: Optional[str] = None) -> None:
@@ -108,8 +113,9 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
         self.fusions = {}
         self._adobe_jobs = {}
         self._adobe_ready = None
-        self.film_counter = 0
-        self.film = film
+        self.unified_jobs: dict[str, dict] = {}
+        self.photoshop_fuser = None
+        self.reviewer = None
         self.images: dict[str, Image.Image] = {}
         self.meta: dict[str, dict] = {}
         self.counter = 0
@@ -786,10 +792,17 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                     ),
                 }
 
+            if mode_used == unified_mod.UNIFIED_MODE:
+                reviewed = synth["verification"]["rounds"][-1]["candidate_sha256"]
+                if guard.sha(result_img.tobytes()) != reviewed:
+                    return {"ok": False, "error": "待保存图像与 AI 评审候选图不一致，已停止保存"}
+
             # 分支规则：该版本 edit_ids 之外的旧层已在上面按基准版本对齐为关闭
             self.repair_counter += 1
             n = self.repair_counter
             label = f"修复 {n}"
+            if mode_used == unified_mod.UNIFIED_MODE and synth.get("needs_review"):
+                label += "（待复核）"
             self.edit_counter += 1
             edit_id = f"edit_{self.edit_counter:03d}"
             overlaps = self._compute_overlaps(edit_id, label, patch, old_enabled, (rw, rh))
@@ -800,7 +813,7 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                 "root_id": root_id,
                 "label": label,
                 "enabled": True,
-                "needs_review": False,
+                "needs_review": bool(synth.get("needs_review", False)),
                 "image_id": None,
                 "bbox": [int(v) for v in patch["bbox"]],
                 "rgb": patch["rgb"],
@@ -837,6 +850,8 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             }
 
             note = _NOTE_BY_MODE.get(mode_used, "已完成局部修复")
+            if synth.get("note"):
+                note = str(synth["note"])
             if layer["transform"].get("fusion"):
                 report=layer["transform"]["fusion"]
                 note = f"融合 {report['candidate']} · 选区外差异为 0，请放大复核边缘"
@@ -868,33 +883,159 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                     "edit_id": edit_id,
                     "locked": False,
                     "is_original": False,
+                    "verification": synth.get("verification"),
                 },
             )
             self.root_of[new_id] = root_id
             self.latest_by_root[root_id] = new_id
             layer["image_id"] = new_id
+            if synth.get("verification") is not None:
+                layer["verification"] = synth["verification"]
             self.edits[edit_id] = layer
             if raw_preserved and new_raw is not None:
                 self.raw[new_id] = new_raw
                 self.write_masks[new_id] = combined_mask
-            return {
-                "ok": True,
-                "result": {
-                    "image": self._image_info(new_id),
-                    "parent_id": image_id,
-                    "label": label,
-                    "mode_used": mode_used,
-                    "elapsed_ms": elapsed_ms,
-                    "note": note,
-                    "tiles": tiles_used,
-                    "crop_side": crop_side,
-                    "protection": protection,
-                    "edit_id": edit_id,
-                    "overlaps": overlaps,
-                },
+            result_payload = {
+                "image": self._image_info(new_id),
+                "parent_id": image_id,
+                "label": label,
+                "mode_used": mode_used,
+                "elapsed_ms": elapsed_ms,
+                "note": note,
+                "tiles": tiles_used,
+                "crop_side": crop_side,
+                "protection": protection,
+                "edit_id": edit_id,
+                "overlaps": overlaps,
             }
+            if synth.get("verification") is not None:
+                result_payload["verification"] = synth["verification"]
+            return {"ok": True, "result": result_payload}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": _clean_error(exc)}
+
+    # -- 统一补丁替换：Codex 补丁 -> Photoshop 融合 -> Agent 核验 -> 二次处理 --
+
+    def photoshop_status(self) -> dict:
+        try:
+            from . import photoshop
+
+            return photoshop.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "available": False, "detail": _clean_error(exc)}
+
+    def unified_start(
+        self,
+        image_id: str,
+        spec: Any,
+        description: str,
+        instruction: str,
+        options: Optional[dict] = None,
+    ) -> dict:
+        try:
+            if image_id not in self.images:
+                return {"ok": False, "error": "找不到指定的图片，请重新选择照片"}
+            if not isinstance(spec, dict):
+                return {"ok": False, "error": "蒙版为空，请先框选或涂抹要修改的区域"}
+            job_id = uuid.uuid4().hex[:12]
+            try:
+                saved_spec = json.loads(json.dumps(spec))
+                saved_options = json.loads(json.dumps(options or {}))
+            except (TypeError, ValueError):
+                saved_spec, saved_options = dict(spec), {}
+            job = {
+                "job_id": job_id,
+                "image_id": image_id,
+                "spec": saved_spec,
+                "description": str(description or ""),
+                "instruction": str(instruction or ""),
+                "options": saved_options,
+                "revision": self._revision(image_id),
+                "cancel": threading.Event(),
+                "lock": threading.Lock(),
+                "created": time.time(),
+                "status": {
+                    "stage": "queued",
+                    "message": "已准备，点击开始后生成补丁",
+                    "round": 0,
+                },
+            }
+            self.unified_jobs[job_id] = job
+            if len(self.unified_jobs) > 8:
+                old = sorted(
+                    self.unified_jobs.items(), key=lambda kv: kv[1].get("created", 0)
+                )
+                for old_id, old_job in old[:-8]:
+                    if old_id != job_id and not old_job["lock"].locked():
+                        self.unified_jobs.pop(old_id, None)
+            return {"ok": True, "job_id": job_id, "image_id": image_id}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": _clean_error(exc)}
+
+    def unified_status(self, job_id: str) -> dict:
+        job = self.unified_jobs.get(job_id)
+        if not job:
+            return {"ok": False, "error": "任务不存在或已结束"}
+        return {"ok": True, "job_id": job_id, **dict(job.get("status") or {})}
+
+    def unified_run(self, job_id: str) -> dict:
+        job = self.unified_jobs.get(job_id)
+        if not job:
+            return {"ok": False, "error": "任务不存在或已结束"}
+        if not job["lock"].acquire(False):
+            return {"ok": False, "error": "该补丁替换任务正在运行，请稍候"}
+
+        def progress(stage: str, message: str, round_no: int = 0) -> None:
+            job["status"] = {
+                "stage": stage,
+                "message": message,
+                "round": int(round_no or 0),
+                "updated": time.time(),
+            }
+
+        try:
+            if job.get("started"):
+                return {"ok": False, "error": "该任务已执行，请重新创建修图任务"}
+            job["started"] = True
+            reply = unified_mod.run_unified_job(self, job, progress)
+            if reply.get("ok"):
+                verification = (reply.get("result") or {}).get("verification") or {}
+                progress("done", verification["note"], verification["final_round"])
+            else:
+                job["status"] = {
+                    "stage": "failed",
+                    "message": str(reply.get("error") or "补丁替换失败"),
+                    "round": int((job.get("status") or {}).get("round", 0)),
+                    "updated": time.time(),
+                }
+            return reply
+        finally:
+            job["lock"].release()
+
+    def unified_cancel(self, job_id: str) -> dict:
+        job = self.unified_jobs.get(job_id)
+        if job:
+            job["cancel"].set()
+            job["status"] = {
+                "stage": "cancelling",
+                "message": "正在取消补丁替换…",
+                "round": int((job.get("status") or {}).get("round", 0)),
+                "updated": time.time(),
+            }
+        return {"ok": True}
+
+    def unified_replace(
+        self,
+        image_id: str,
+        spec: Any,
+        description: str,
+        instruction: str,
+        options: Optional[dict] = None,
+    ) -> dict:
+        started = self.unified_start(image_id, spec, description, instruction, options)
+        if not started.get("ok"):
+            return started
+        return self.unified_run(started["job_id"])
 
     # -- 编辑层管理 --------------------------------------------------------
 
@@ -1064,15 +1205,28 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             poisson = bool(layer.get("poisson", False))
 
             started = time.perf_counter()
-            synth = self._synthesize_patch(
-                context_img,
-                mask_arr,
-                new_description,
-                new_instruction,
-                feather,
-                color_match=color_match,
-                poisson=poisson,
-            )
+            if layer.get("mode_used") == unified_mod.UNIFIED_MODE:
+                if not layer.get("enabled"):
+                    return {"ok": False, "error": "请先启用待重生成的图层，以便评审最终画面"}
+                higher = sorted(
+                    (e for e in self.edits.values() if e.get("root_id") == root_id
+                     and e.get("enabled") and int(e.get("order", 0)) > order),
+                    key=lambda e: int(e["order"]),
+                )
+                job = dict(image_id=base_image_id or self.latest_by_root.get(root_id, root_id),
+                           spec=guard.frozen(mask_arr), description=new_description,
+                           instruction=new_instruction)
+                reviewed = unified_mod.run_unified_job(
+                    self, job, layer_context=context_img, upper_layers=tuple(higher)
+                )
+                if not reviewed.get("ok"):
+                    return reviewed
+                synth = reviewed["synth"]
+            else:
+                synth = self._synthesize_patch(
+                    context_img, mask_arr, new_description, new_instruction, feather,
+                    color_match=color_match, poisson=poisson,
+                )
             elapsed_ms = int(round((time.perf_counter() - started) * 1000))
             patch = synth["patch"]
             mode_used = synth["mode_used"]
@@ -1103,9 +1257,12 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                 "elapsed_ms": elapsed_ms,
                 "description": new_description,
                 "instruction": new_instruction,
-                "needs_review": False,
+                "needs_review": bool(synth.get("needs_review")),
                 "overlaps": overlaps,
             })
+            verification = synth.get("verification")
+            if verification:
+                staged["verification"] = verification
 
             enabled_layers: list[dict] = []
             for e in self.edits.values():
@@ -1116,6 +1273,8 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             enabled_without = [e for e in enabled_layers if e.get("id") != edit_id]
             base_img = imaging.composite_edits(root_img, enabled_without)
             result_img = imaging.composite_edits(root_img, enabled_layers)
+            if verification and guard.sha(result_img.tobytes()) != verification["rounds"][-1]["candidate_sha256"]:
+                return {"ok": False, "error": "重生成图像与评审候选图不一致，已停止保存"}
             gate = imaging.diff_report(
                 np.asarray(base_img, dtype=np.uint8),
                 np.asarray(result_img, dtype=np.uint8),
@@ -1148,7 +1307,12 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             parent_meta = self.meta.get(old_latest, {}) or self.meta.get(root_id, {})
             root_meta = self.meta.get(root_id, {})
             label = str(layer.get("label", ""))
-            note = "已重新生成该区域（以上下层为上下文）"
+            note = synth.get("note") or "已重新生成该区域（以上下层为上下文）"
+            if verification:
+                label = label.removesuffix("（待复核）")
+                if staged["needs_review"]:
+                    label += "（待复核）"
+                staged["label"] = label
             parent_name = str(parent_meta.get("name") or f"{root_id}.png")
             stem, ext = os.path.splitext(parent_name)
             new_name = f"{stem}_{label.replace(' ', '')}{ext or '.png'}"
@@ -1168,6 +1332,7 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                     "root_id": root_id,
                     "edit_ids": [e["id"] for e in enabled_layers],
                     "edit_id": edit_id,
+                    "verification": verification,
                     "locked": False,
                     "is_original": False,
                 },
@@ -1186,6 +1351,7 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                     "image": self._image_info(new_id),
                     "parent_id": parent_version,
                     "label": label,
+                    "verification": verification,
                     "mode_used": mode_used,
                     "elapsed_ms": elapsed_ms,
                     "note": note,

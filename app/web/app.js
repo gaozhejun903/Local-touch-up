@@ -50,12 +50,13 @@
       'historyList', 'btnReselect', 'stage', 'stageView', 'imageHolder', 'mainImg', 'maskCanvas', 'compareLayer',
       'beforeImg', 'compareLine', 'compareKnob', 'stageEmpty', 'dropCard', 'btnPick', 'stageLoading', 'loadingText',
       'toolPill', 'btnClearMask', 'brushRange', 'descInput', 'hintChip', 'btnClearHint', 'btnAnalyze', 'issueTag',
-      'interpText', 'instrInput', 'featherRange', 'featherOut', 'chkColor', 'chkPoisson', 'btnGenerate',
+      'interpText', 'instrInput', 'btnGenerate',
       'btnRedescribe', 'resultNote', 'resultMode', 'resultElapsed', 'exportFmt', 'exportQuality', 'btnExport', 'btnNextFix',
       'btnDiscard', 'settingsModal', 'btnCloseSettings', 'cliInfo',
       'btnTest', 'testResult', 'btnCancelCfg', 'toasts', 'btnClearMask', 'stageHint', 'filmstrip',
       'btnUndo', 'btnRedo', 'btnPeek', 'zoomHud', 'btnZoomOut', 'zoomPct', 'btnZoomIn', 'btnFit',
-      'layersBlock', 'layersList',
+      'layersBlock', 'layersList', 'psEnvInfo', 'unifiedSteps', 'unifiedProgress', 'unifiedResult',
+      'unifiedVerdict', 'unifiedDetail', 'unifiedRounds',
     ].forEach((id) => { el[id] = document.getElementById(id); });
     el.ctx = el.maskCanvas.getContext('2d',{willReadFrequently:true});
     el.toolBtns = $$('.tool-btn[data-tool]');
@@ -86,6 +87,7 @@
     let editSeq = 0;
     let edits = [];
     let currentId = 'm_001';
+    const mockJobs = {};
     // 每个版本实际应用的图层 id（对应后端 meta.edit_ids），用于按显示版本回显开关/自检
     let imageEdits = { m_001: [] };
     const ok = (o) => Object.assign({ ok: true }, o);
@@ -304,6 +306,52 @@
           },
         });
       },
+      async photoshop_status() {
+        return ok({ available: true, detail: '界面预览模式：将模拟本机 Photoshop 自动融合' });
+      },
+      async unified_start(image_id, spec, description, instruction, options) {
+        resetMock();
+        const job_id = 'mock_job_' + Date.now();
+        mockJobs[job_id] = { image_id, spec: clone(spec || {}), description: description || '', instruction: instruction || '' };
+        return ok({ job_id, image_id });
+      },
+      async unified_status(job_id) {
+        return ok({ job_id, stage: 'agent_review', message: '正在模拟 Photoshop 融合与 Agent 核验…', round: 1 });
+      },
+      async unified_cancel() { return ok({}); },
+      async unified_run(job_id) {
+        const job = mockJobs[job_id];
+        if (!job) return { ok: false, error: '任务不存在或已结束' };
+        const res = await this.generate(job.image_id, job.description, job.instruction, job.spec);
+        if (!res || !res.ok) return res;
+        const verification = {
+          pipeline: 'codex_photoshop_agent_review',
+          passed: true,
+          needs_manual_review: false,
+          degraded: false,
+          method: 'local+codex_vision',
+          final_round: 1,
+          reasons: [],
+          note: '补丁替换完成：Codex 生成补丁 → Photoshop 融合 → Agent 核验通过（界面预览数据）',
+          rounds: [{
+            round: 1,
+            passed: true,
+            decision: '本地指标与 Agent 视觉核验均通过',
+            photoshop: { params: { feather_width: 10, color_match: false } },
+            local: { smooth: true, reasons: [] },
+            ai: { available: true, requirements_met: true, smooth: true, issue_type: '无', suggestion: '' },
+          }],
+        };
+        res.result.verification = verification;
+        res.result.mode_used = 'codex_photoshop';
+        res.result.note = verification.note;
+        return res;
+      },
+      async unified_replace(image_id, spec, description, instruction, options) {
+        const started = await this.unified_start(image_id, spec, description, instruction, options);
+        if (!started || !started.ok) return started;
+        return this.unified_run(started.job_id);
+      },
       async get_image(image_id) {
         if (images[image_id]) return ok({ image: clone(images[image_id]) });
         return ok({ image: clone(images.m_001) });
@@ -324,6 +372,8 @@
       import_image_dataurl: fail, analyze_problem: fail, generate: fail, get_image: fail,
       export_image: fail, export_image_path: fail, app_info: fail,
       list_edits: fail, set_edit_enabled: fail, remove_edit: fail, regenerate_edit: fail, check_edits: fail,
+      unified_start: fail, unified_status: fail, unified_run: fail, unified_cancel: fail,
+      unified_replace: fail, photoshop_status: fail,
     };
   })();
 
@@ -345,8 +395,8 @@
     empty: '拖入照片，或点击画布中间选择文件',
     describe: '可选：在画布上拖出大致范围，然后到右侧描述问题',
     analyzing: '正在分析问题，请稍候',
-    confirm: '用左侧工具修整蒙版，再点右侧「开始修复」',
-    generating: '正在重生成蒙版内的区域，请稍候',
+    confirm: '用左侧工具修整蒙版，再点右侧「开始补丁替换」',
+    generating: '正在生成补丁、Photoshop 融合并核验接缝，请稍候',
     result: '拖动分隔线对比修复前后 · 按住 \\ 看原图',
   };
 
@@ -380,17 +430,15 @@
   let studio;
   function setState(st) {
     document.getElementById('nativeView').hidden=!S.image;
-    if(st==='describe'||st==='empty'){
-      studio?.clearPatch();
-      studio?.fusion.setRoute('codex');
-    }
     if(S.state!==st) {
       const panel=document.querySelector('[data-for="'+st+'"]');
       if(panel) panel.scrollTop=0;
     }
     document.getElementById('receipt').hidden=true;
     if(st==='confirm' && S.api?.confirm_limit) S.api.confirm_limit(S.baseId,S.hintBox);
-    if(st==='confirm') studio?.fusion.sync();
+    if(st==='confirm') refreshPhotoshopEnv();
+    if(el.unifiedResult && st!=='result') el.unifiedResult.hidden = true;
+    if(st==='generating') resetUnifiedSteps();
     if (S.peeking) {
       S.peeking = false;
       document.body.classList.remove('peeking');
@@ -410,7 +458,7 @@
 
     const loading = st === 'analyzing' || st === 'generating';
     el.stageLoading.hidden = !loading;
-    el.loadingText.textContent = st === 'analyzing' ? '正在理解问题' : '正在重生成蒙版区域';
+    el.loadingText.textContent = st === 'analyzing' ? '正在理解问题' : '正在生成补丁并调用 Photoshop 融合';
 
     el.toolPill.hidden = !(hasImage && (st === 'describe' || st === 'confirm'));
     if (st === 'describe') S.tool = 'rect';
@@ -434,13 +482,105 @@
     if (isResult) {
       const r = S.result;
       el.resultNote.textContent = r.note || '只重画了蒙版区域，其余像素保持原样。';
-      const modes = { local_patch:'本地补丁', film_engine:'胶片模拟', denoise:'降噪与锐化', masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
+      const modes = { codex_photoshop:'Codex 补丁 + Photoshop 融合', local_patch:'本地补丁', denoise:'降噪与锐化', masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
       el.resultMode.textContent = modes[r.mode_used] || r.mode_used || '';
       el.resultElapsed.textContent = (r.elapsed_ms != null ? r.elapsed_ms + ' ms' : '');
+      renderUnifiedResult(r.verification);
     }
 
     layoutImage();
     redrawMask();
+  }
+
+  async function refreshPhotoshopEnv() {
+    if (!el.psEnvInfo) return;
+    if (!S.api || typeof S.api.photoshop_status !== 'function') {
+      el.psEnvInfo.textContent = '开始后将调用本机 Photoshop 自动融合。';
+      return;
+    }
+    try {
+      const r = await S.api.photoshop_status();
+      if (!r || r.ok === false) {
+        el.psEnvInfo.textContent = '提示：' + ((r && (r.detail || r.error)) || '无法检查本机 Photoshop，开始时会再次检测。');
+        el.psEnvInfo.classList.add('warn');
+        return;
+      }
+      el.psEnvInfo.textContent = r.available
+        ? '本机 Photoshop 已就绪：' + (r.detail || '将自动完成融合')
+        : '提示：' + (r.detail || '未检测到本机 Photoshop，请先安装并启动过一次 Photoshop 2023');
+      el.psEnvInfo.classList.toggle('warn', !r.available);
+    } catch (e) {
+      el.psEnvInfo.textContent = '提示：无法检查本机 Photoshop，开始时会再次检测。';
+      el.psEnvInfo.classList.add('warn');
+    }
+  }
+
+  const UNIFIED_ORDER = ['codex_patch', 'photoshop_fuse', 'agent_review', 'second_pass', 'done'];
+  function resetUnifiedSteps() {
+    if (!el.unifiedSteps) return;
+    $$('#unifiedSteps li').forEach((li) => li.classList.remove('active', 'done'));
+    if (el.unifiedProgress) el.unifiedProgress.textContent = '正在准备…';
+  }
+  function setUnifiedStage(stage, message, roundNo) {
+    const stageMap = { queued: 'codex_patch', prepare: 'codex_patch', saving: 'done', failed: 'done' };
+    const norm = stageMap[stage] || stage;
+    const idx = UNIFIED_ORDER.indexOf(norm);
+    if (el.unifiedSteps) {
+      $$('#unifiedSteps li').forEach((li, i) => {
+        const s = li.dataset.stage;
+        let done = idx >= 0 && i < idx;
+        if ((roundNo || 0) >= 2 && s === 'second_pass' && norm !== 'second_pass') done = true;
+        li.classList.toggle('active', s === norm);
+        li.classList.toggle('done', done && s !== norm);
+      });
+    }
+    const prefix = (roundNo || 0) > 1 ? '第 ' + roundNo + ' 轮 · ' : '';
+    const text = prefix + (message || '');
+    if (el.unifiedProgress) el.unifiedProgress.textContent = text;
+    if (el.loadingText) el.loadingText.textContent = text || HINT_OF.generating;
+    if (el.stageHint) el.stageHint.textContent = text || HINT_OF.generating;
+  }
+  function renderUnifiedResult(v) {
+    if (!el.unifiedResult) return;
+    if (!v || !Array.isArray(v.rounds)) {
+      el.unifiedResult.hidden = true;
+      return;
+    }
+    el.unifiedResult.hidden = false;
+    el.unifiedResult.classList.toggle('failed', !v.passed);
+    if (v.passed) {
+      el.unifiedVerdict.textContent = v.rounds.at(-1)?.ai?.requirements_met === true
+        ? 'AI 已确认修图要求和接缝，本地检查通过' : '历史记录未包含修图目标评审';
+    } else {
+      el.unifiedVerdict.textContent = '未通过自动核验，仅供人工复核';
+    }
+    const pieces = [];
+    pieces.push('核验方式：' + (v.method === 'local_only_degraded' ? 'AI 未返回有效判断，仅有本地指标' : '本地接缝指标 + AI 修图评审'));
+    pieces.push('完成轮次：第 ' + (v.final_round || 1) + ' 轮');
+    if (v.degraded) pieces.push('有轮次发生核验降级');
+    if (Array.isArray(v.reasons) && v.reasons.length) pieces.push('原因：' + v.reasons.join('；'));
+    el.unifiedDetail.textContent = pieces.join(' · ');
+    el.unifiedRounds.innerHTML = '';
+    v.rounds.forEach((r) => {
+      const li = document.createElement('li');
+      const round = '第 ' + (r.round || 1) + ' 轮';
+      const local = r.local && r.local.smooth ? '本地指标通过' : ('本地指标未通过' + (r.local && r.local.reasons && r.local.reasons.length ? '（' + r.local.reasons.join('；') + '）' : ''));
+      let ai;
+      if (!r.ai || !r.ai.available) ai = 'Agent 视觉核验不可用（' + ((r.ai && r.ai.error) || '已降级为本地指标') + '）';
+      else {
+        const goal = r.ai.requirements_met === true ? '目标达成' : r.ai.requirements_met === false ? '目标未达成' : '目标未评审';
+        ai = [goal, r.ai.smooth ? '接缝自然' : '接缝需改善', r.ai.issue_type !== '无' && r.ai.issue_type, r.ai.suggestion].filter(Boolean).join(' · ');
+      }
+      const ps = (r.photoshop && r.photoshop.params) || {};
+      const regions = ps.shadow_regions ?? ps.color_match_info?.regions ?? 0;
+      const mode = !ps.light_shadow ? '常规融合' : regions > 0
+        ? '浅色背景去阴影已应用于 ' + regions + ' 个区域'
+        : '补丁不符合浅色去阴影条件，使用常规融合';
+      const param = 'Photoshop · ' + mode + ' · 基础羽化 ' + (ps.feather_width != null ? ps.feather_width : '—') + ' px · 颜色匹配 ' + (ps.color_match ? '开' : '关');
+      const decision = r.passed ? '本轮通过' : '本轮未通过';
+      li.textContent = round + '：' + param + ' · ' + local + ' · ' + ai + ' · ' + decision;
+      el.unifiedRounds.appendChild(li);
+    });
   }
 
   /* ------------------------------ 画布布局与蒙版绘制 ------------------------------ */
@@ -797,7 +937,6 @@
       comparePos: S.comparePos,
       desc: el.descInput.value,
       instr: el.instrInput.value,
-      route: document.getElementById('route').value,
     });
     if (opts && opts.state) snap.state = opts.state;
     if (opts && opts.feather != null) snap.maskSpec.feather = opts.feather;
@@ -844,8 +983,6 @@
     el.descInput.value = s.desc || '';
     el.instrInput.value = s.instr || '';
     el.brushRange.value = String(S.brushSize);
-    el.featherRange.value = String(S.maskSpec.feather);
-    el.featherOut.textContent = Number(S.maskSpec.feather).toFixed(3);
     el.hintChip.hidden = !S.hintBox;
     if (S.image) {
       el.ambient.style.backgroundImage = 'url("' + S.image.preview + '")';
@@ -856,9 +993,6 @@
     setState(s.state);
     if (s.state === 'confirm') {
       el.instrInput.value=s.instr||'';
-      if(s.route && s.route!==document.getElementById('route').value){
-        studio.clearPatch();studio.fusion.setRoute(s.route);
-      }
     }
     if (s.state === 'result' && S.result) {
       refreshEdits(S.result.image.id);
@@ -1100,7 +1234,11 @@
       pushUndoSnap(preSnap);
       setState('result');
       await refreshEdits(S.result.image.id);
-      toast('已重生成该区域', 'ok');
+      if (r.result.verification?.passed === false) {
+        toast('重生成结果未通过评审，仅供人工复核', 'warn');
+      } else {
+        toast('已重生成该区域', 'ok');
+      }
     } catch (e) {
       S.result = prevResult;
       setState('result');
@@ -1248,13 +1386,6 @@
     S.dragRect = null;
     el.descInput.value = '';
     el.instrInput.value = '';
-    el.featherRange.value = '0.012';
-    el.featherOut.textContent = '0.012';
-    el.chkColor.checked = true;
-    el.chkColor.disabled = false;
-    el.chkPoisson.checked = false;
-    S.colorMatch = true;
-    S.poisson = false;
     S.zoom = 1;
     S.pan = { x: 0, y: 0 };
     S.featherCommitted = 0.012;
@@ -1285,8 +1416,6 @@
     S.dragRect = null;
     S.featherCommitted = 0.012;
     el.hintChip.hidden = true;
-    el.featherRange.value = '0.012';
-    el.featherOut.textContent = '0.012';
   }
 
   function onHistoryClick(id) {
@@ -1343,8 +1472,6 @@
       S.maskSpec = { bbox: r.analysis.bbox.slice(), strokes: [], feather: 0.012 };
       S.tool = 'rect';
       S.featherCommitted = 0.012;
-      el.featherRange.value = '0.012';
-      el.featherOut.textContent = '0.012';
       pushUndoSnap(preSnap);
       setState('confirm');
     } catch (e) {
@@ -1359,44 +1486,71 @@
   async function onGenerate() {
     if (S.busy) return;
     if (!S.baseId) return;
-    const route=document.getElementById('route').value;
-    const fromFile=['file','adobe'].includes(route);
-    const patch=fromFile?studio.patchOptions():null;
-    if(fromFile&&!patch){toast('请先导入补丁文件','warn');return;}
-    if(route==='cloud' && S.mock){toast('云端生成需要桌面端连接','warn');return;}
-    const preview=!S.mock && !patch?.direct && document.getElementById('blendMode').value!=='legacy';
     if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
       return;
     }
     const description = el.descInput.value.trim();
     const instruction = el.instrInput.value.trim();
+    if (!description && !instruction) {
+      toast('请先填写修复指令或问题描述', 'error');
+      el.instrInput.focus();
+      return;
+    }
     const preSnap = snapshot();
     S.busy = true;
     setState('generating');
+    let timer = null;
     try {
-      if (!S.mock) {const confirmed=await S.api.confirm_limit(S.baseId,S.hintBox);if(!confirmed.ok) throw Error(confirmed.error);}
-      const spec={...S.maskSpec,patch,limit:S.hintBox,feather:Number(el.featherRange.value)};
-      el.loadingText.textContent=patch?'正在读取补丁…':'正在生成局部补丁…';
-      if(route==='cloud'){
-        spec.patch=await studio.fusion.cloud(S.baseId,spec,instruction);
-        if(!spec.patch){setState('confirm');el.instrInput.value=instruction;return;}
+      if (!S.mock) {
+        const confirmed = await S.api.confirm_limit(S.baseId, S.hintBox);
+        if (confirmed && confirmed.ok === false) throw Error(confirmed.error);
       }
-      const r=preview ? await studio.fusion.preview(S.baseId,spec,description,instruction)
-        : await S.api.generate(S.baseId,description,instruction,spec,S.colorMatch,S.poisson);
-      if(preview&&!r){setState('confirm');el.instrInput.value=instruction;return;}
+      const spec = { ...S.maskSpec, limit: S.hintBox, feather: Number(S.maskSpec.feather != null ? S.maskSpec.feather : 0.012) };
+      const api = S.api;
+      if (typeof api.unified_start !== 'function' || typeof api.unified_run !== 'function') {
+        throw Error('当前桌面桥接不支持统一补丁替换，请重启应用');
+      }
+      const job = await api.unified_start(S.baseId, spec, description, instruction, {});
+      if (!job || !job.ok) throw Error((job && job.error) || '无法开始补丁替换');
+      const stop = document.getElementById('cancelPatchJob');
+      stop.disabled = false;
+      stop.onclick = async () => {
+        stop.disabled = true;
+        try {
+          await api.unified_cancel(job.job_id);
+          stop.textContent = '当前调用结束后停止';
+        } catch (e) {
+          stop.disabled = false;
+          toast('取消请求失败，请重试', 'error');
+        }
+      };
+      setUnifiedStage('queued', '正在准备补丁替换…', 0);
+      timer = setInterval(async () => {
+        try {
+          const st = await api.unified_status(job.job_id);
+          if (st && st.ok) setUnifiedStage(st.stage, st.message, st.round);
+        } catch (e) { /* 轮询失败不打断主任务 */ }
+      }, 350);
+      const r = await api.unified_run(job.job_id);
+      clearInterval(timer); timer = null;
       if (!r || !r.ok) {
-        toast((r && r.error) || '修复失败', 'error');
-        setState('confirm');el.instrInput.value=instruction;
+        toast((r && r.error) || '补丁替换失败', 'error');
+        setState('confirm'); el.instrInput.value = instruction;
         return;
       }
       S.result = r.result;
       S.comparePos = 0.6;
-      pushHistory(r.result.image, r.result.label || '修复', S.baseId);
+      pushHistory(r.result.image, r.result.label || '补丁替换', S.baseId);
       pushUndoSnap(preSnap);
       setState('result');
       await refreshEdits(S.result.image.id);
-      toast('修复完成', 'ok');
+      const v = r.result.verification;
+      if (v?.passed && v.rounds?.at(-1)?.ai?.requirements_met === true) {
+        toast('修图要求与接缝评审通过', 'ok');
+      } else {
+        toast('未通过自动核验，当前图片仅供复核。请查看评审意见。', 'warn');
+      }
       const overlaps = Array.isArray(r.result.overlaps) ? r.result.overlaps : [];
       if (overlaps.length) {
         const top = overlaps.reduce((a, b) => ((Number(b.ratio) || 0) > (Number(a.ratio) || 0) ? b : a));
@@ -1404,9 +1558,15 @@
         toast('新蒙版与「' + (top.label || top.edit_id || '其他修复') + '」重叠 ' + pct + '%，重叠区域会被重新生成', 'warn');
       }
     } catch (e) {
-      toast('修复失败：' + (e && e.message ? e.message : e), 'error');
-      setState('confirm');el.instrInput.value=instruction;
+      if (timer) clearInterval(timer);
+      toast('补丁替换失败：' + (e && e.message ? e.message : e), 'error');
+      setState('confirm'); el.instrInput.value = instruction;
     } finally {
+      if (timer) clearInterval(timer);
+      const stop = document.getElementById('cancelPatchJob');
+      stop.disabled = true;
+      stop.onclick = null;
+      stop.textContent = '停止修图';
       S.busy = false;
       renderLayers();
       syncUndoUi();
@@ -1702,25 +1862,6 @@
       });
     });
 
-    el.featherRange.addEventListener('input', () => {
-      const v = Number(el.featherRange.value);
-      S.maskSpec.feather = v;
-      el.featherOut.textContent = v.toFixed(3);
-    });
-    el.featherRange.addEventListener('change', () => {
-      const v = Number(el.featherRange.value);
-      if (v === S.featherCommitted) return;
-      pushUndoSnap(snapshot({ feather: S.featherCommitted }));
-      S.featherCommitted = v;
-      S.maskSpec.feather = v;
-    });
-    el.chkColor.addEventListener('change', () => { S.colorMatch = el.chkColor.checked; });
-    el.chkPoisson.addEventListener('change', () => {
-      S.poisson = el.chkPoisson.checked;
-      el.chkColor.disabled = S.poisson;
-      if (S.poisson) { el.chkColor.checked = false; S.colorMatch = false; }
-      else { el.chkColor.checked = true; S.colorMatch = true; }
-    });
     el.brushRange.addEventListener('input', () => { S.brushSize = Number(el.brushRange.value); });
     el.exportFmt.addEventListener('change', () => { el.exportQuality.disabled = el.exportFmt.value !== 'jpeg'; });
 
@@ -1782,9 +1923,11 @@
     setState('confirm');
     if (st === 'confirm') return;
 
-    const g = await S.api.generate(S.baseId, desc, S.analysis.repair_instruction, {
-      bbox: S.maskSpec.bbox, strokes: [], feather: 0.012,
-    }, true, false);
+    const g = S.api.unified_replace
+      ? await S.api.unified_replace(S.baseId, { bbox: S.maskSpec.bbox, strokes: [], feather: 0.012 }, desc, S.analysis.repair_instruction, {})
+      : await S.api.generate(S.baseId, desc, S.analysis.repair_instruction, {
+        bbox: S.maskSpec.bbox, strokes: [], feather: 0.012,
+      }, true, false);
     if (g && g.ok) {
       S.result = g.result;
       S.comparePos = 0.56;
@@ -1827,7 +1970,6 @@
       else { dead = true; api = DeadBridge; }
     }
     S.api = api;
-    if(forceMock)document.getElementById('blendMode').value='legacy';
     studio=window.setupStudio({S,el,toast,setState,commitUndo,applyImage,pushHistory,refreshEdits,redrawMask,onExport});
 
     let boot = null;
@@ -1849,7 +1991,6 @@
     if (forceMock) {
       await previewState(params);
       applyPreviewParams(params);
-      if (['film_ready','film_unavailable'].includes(params.get('state'))) await studio.openFilm(params.get('state')==='film_unavailable');
       if (params.get('settings') === '1') openSettings();
     } else {
       setState('empty');

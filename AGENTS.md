@@ -19,13 +19,27 @@
 6. 导出后必须重新打开文件逐像素比对（蒙版外差异像素 = 0、各通道最大绝对差 = 0）并校验 ICC 字节一致；任何指标未通过都如实写入 `verification.reasons`，禁止宣称完全无损。
 7. 遇到当前架构不支持的源图（16 位、CMYK、EXIF 非 1 方向、HDR 等），按回执如实说明未保留的信息，不要假装通过。
 
+### 统一补丁替换流程（界面唯一入口）
+
+用户确认选区/指令后，补丁替换统一走：**Codex 生成本地局部补丁 → 本机 Photoshop 自动融合 → Agent 核验接缝 → 需要时自动二次处理（最多 1 次）**。界面旧的补丁来源/路线选择已收敛，只保留这一条流程。
+
+- Codex 生成补丁：复用 `providers.py` 的 Codex CLI 与 `EDIT_PROMPT_CONSTRAINTS_EN`，补丁 PNG 写入 `runtime/unified/<job>/roundN-codex-patch.png`；原图只读。
+- Photoshop 自动融合：`app/core/photoshop.py` 在独立子进程 `app/core/ps_worker.py` 中通过 win32com 调用已注册的 `Photoshop.Application`（Adobe Photoshop 2023），默认超时 150 秒；不要依赖用户手动操作，不要用 Photoshop 覆盖原图，结束时关闭本次启动的实例与文档。前置条件：本机安装 Photoshop 2023 且当前 Python 环境安装 `pywin32`（见 `requirements.txt`）。
+- 保护门禁：Photoshop 结果必须是同尺寸 8 位 RGB PNG；只接受蒙版内像素，蒙版外差异必须为 0（轻微漂移按原像素重合成并复验，异常大范围变化拒绝），最终仍走 `bridge._generate` 与 `imaging.diff_report` 零差异门禁，导出逐像素复验与 ICC 校验不得弱化。
+- 核验：本地 `seams`/`fusion` 接缝指标与 Codex 视觉审查（提示注入 `ANALYZE_PROMPT_CONSTRAINTS_ZH`，严格 JSON：`smooth`/`issue_type`/`suggestion`/`needs_regenerate`）任一认为不顺畅即二次处理；Codex 失败/超时/解析失败时降级为本地指标并在 `verification` 中如实标注 `degraded`/`local_only`，禁止静默假通过。二次仍不通过时返回版本但标注「未通过自动核验/需要人工检查」，图层 `needs_review=true`。
+- 每轮参数、输出与核验结论写入 `result.verification.rounds`，界面进度与结果页展示中文状态。细则见 `docs/unified_patch_flow.md`。
+
 ### 常用命令
 
 ```powershell
 $env:PYTHONIOENCODING='utf-8'
 python -m unittest tests.test_core      # 后端单元测试（离线桩，不联网）
+python -m unittest discover -s tests -p "test_*.py"   # 全套（含统一流程与可选真实 Photoshop 集成测试）
+python run_app.py --selftest "$env:TEMP\lr-unified-selftest.json"
 python build_exe.py                     # 重新打包 dist\LocalRetouch\LocalRetouch.exe
 dist\LocalRetouch\LocalRetouch.exe --selftest out.json
 ```
+
+真实 Photoshop 集成测试在未安装或不可用时自动跳过；本机可用时会真实启动 Photoshop 融合假补丁并在结束后关闭本次启动的进程。
 
 改完前端或后端源码后，用户运行的是 `dist\LocalRetouch\LocalRetouch.exe`，必须重新打包，否则新行为不会生效。

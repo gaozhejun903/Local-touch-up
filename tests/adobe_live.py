@@ -85,7 +85,7 @@ def main():
     errors = []
 
     def rpc(fn, args):
-        if fn.startswith("_") or "film" in fn:
+        if fn.startswith("_"):
             raise AssertionError(fn)
         if fn == "export_image":
             reply = api.export_image_path(

@@ -4,7 +4,7 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -180,9 +180,3 @@ class FusionTests(unittest.TestCase):
                         restored.raw[new][~self.mask], self.base[~self.mask]
                     )
             api.provider_factory.assert_not_called()
-
-    @patch.dict("os.environ", LOCALRETOUCH_NO_GPU="1")
-    def test_no_gpu(self):
-        with patch("app.core.film.get_host") as host:
-            self.assertFalse(Api().film_status()["available"])
-            host.assert_not_called()

@@ -65,29 +65,6 @@ def main():
         click("#finish")
         page.wait_for_selector("body[data-state=result]", timeout=60000)
         snap("result")
-        click(".film-tool:visible")
-        page.wait_for_function(
-            "!document.querySelector('#filmControls').disabled || document.querySelector('#filmControls').hidden"
-        )
-        snap("film")
-        if api.film_status()["available"]:
-            click("#filmPreview")
-            page.wait_for_function(
-                "document.getElementById('workNote').textContent.includes('预览完成')",
-                timeout=90000,
-            )
-            click("#filmApply")
-            page.wait_for_selector("#workbench", state="hidden", timeout=180000)
-            assert "胶片" in page.locator("#resultMode").inner_text()
-        else:
-            click("#closeWork")
-        for state in ["film_ready", "film_unavailable"]:
-            page.goto(
-                (ROOT / "app/web/index.html").as_uri() + "?preview=1&state=" + state
-            )
-            page.wait_for_selector("#workbench[open]")
-            assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-            snap(state)
         assert not errors, errors
         browser.close()
         print("studio ok")

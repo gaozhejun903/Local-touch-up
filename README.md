@@ -2,15 +2,15 @@
 
 LocalRetouch 是一款 Windows 桌面修图工具。用一句话描述要修改的地方，检查模型标出的蓝色蒙版，再决定哪些像素可以改动。每次修复都会生成独立图层，方便单独关闭或重做。
 
-使用 Codex 分析时会发送整图预览（长边最多 1280 像素）、描述和可选框选坐标。Codex 局部重绘会发送裁片、蒙版与指令。选用 Adobe 云端生成时，程序在确认后发送带上下文的 sRGB 参考裁片及带目标边界的指令。精确蒙版留在本机，最终合成只写入获准的像素。用本地文件可离线完成融合。
+应用通过 Codex 生成局部补丁，由本机 Photoshop 合成。每次补丁替换最多进行两轮 AI 评审。评审会发送修复前后局部裁片、对应蒙版、成片预览、描述与修复指令。原图只读，写入仅限授权区域。详见[图像补丁规范](docs/图像补丁规范.md)。
 
 ## 功能与开发规范
 
 | 工作流程 | 入口和能力 |
 |---|---|
-| [局部智能融合](modify/局部修复智能融合设计与验收规范.md) | 选区确认页。复用素材比较候选，支持裁片回贴、重新融合和接缝热图 |
+| [统一补丁替换流程](docs/unified_patch_flow.md) | 选区确认页。Codex 生成局部补丁 → 本机 Photoshop 自动融合 → Agent 核验接缝 → 必要时自动二次处理，详见流程与判定规则 |
+| [局部智能融合](modify/局部修复智能融合设计与验收规范.md) | 复用素材比较候选，支持重新融合和接缝热图（后端能力保留） |
 | [摄影降噪与锐化](modify/摄影降噪与锐化设计规范.md) | 导入页或照片右侧。原尺寸取样、候选对比、本地双阶段 BM3D、色度滤波、多尺度锐化、保护区、可选智能建议与批量导出 |
-| [胶片模拟](modify/胶片模拟SpektraLab集成指令规范.md) | 照片或成片右侧。使用本地 Vulkan 宿主，选择胶片、相纸、强度、曝光、颗粒与光晕 |
 | [局部替换与原色保护](modify/局部图片替换与选区外原色保护工作流规范.md) | 手动选区、矩形、多边形、二值蒙版、独立保护区、外部补丁、图层工程与 PSD |
 | [局部再生成与交付验收](modify/AI局部再生成与选区外零偏差修图工作流.md) | 文件哈希、冻结蒙版、导出复读、实际变化图、ICC 与元数据记录、30 项验收清单 |
 
@@ -20,48 +20,43 @@ LocalRetouch 是一款 Windows 桌面修图工具。用一句话描述要修改�
 
 已有打包目录时，双击 `dist\LocalRetouch\LocalRetouch.exe` 即可启动。复制到其他电脑时请保留整个 `LocalRetouch` 文件夹。程序优先使用 Microsoft Edge WebView2 显示窗口。
 
-源码开发使用 Windows x64、Python 3.13 和 WebView2。项目根目录执行以下命令。安装脚本兼容 python313.exe 或 py -3.13，不修改全局 Python。引擎下载只需在安装或更新时进行，未安装时可继续使用其他功能。
+源码开发使用 Windows x64、Python 3.13 和 WebView2。项目根目录执行以下命令。安装脚本兼容 python313.exe 或 py -3.13，不修改全局 Python。
 
 ~~~powershell
 .\scripts\setup_python313.ps1
 $py = ".\.venv313\Scripts\python.exe"
-& $py scripts\fetch_film_engine.py
 & $py run_app.py
 ~~~
 
 后文的 `python` 命令均使用同一虚拟环境。若本机默认解释器指向旧版，请替换为 `& $py`。
 
-## 浅色工作台与 Adobe 云端编辑
+## 统一补丁替换流程（Codex + 本机 Photoshop + Agent 核验）
 
-从首页打开照片或奥体样片，点「手动选区 · Photoshop / 本地补丁」。用多边形、黑白 PNG 或画笔指定范围。蓝色可写，橙色锁定。程序支持三种修复素材来源，另保留 Codex 局部生成入口。
+从首页打开照片或奥体样片，用「用 Codex 定位选区」或「手动选区 · 补丁替换」得到蓝色蒙版；蓝色可写，橙色锁定。确认蒙版与修复指令后点击「开始补丁替换」，程序自动执行：
 
-- **Adobe · 云端生成式编辑**　需要已登录的 Codex 桌面版和已连接的 Adobe 账号。「检测连接」不上传照片。填写修复指令后点「云端生成并预览」，检查裁片大小和授权像素数，再确认发送。裁片含选区外环境，可能保存在 Adobe 云端并消耗生成额度。回传 PNG 缺少 ICC 时，先确认是否按 sRGB 解释。可在相同原图、指令和选区下复用上次回传。
-- **Adobe Photoshop · 裁片往返**　点「准备 Photoshop 素材」。在 `runtime/photoshop` 下查看参考裁片、黑白蒙版、处理指令及定位清单。用外部编辑器处理后导回不透明的 8 位 RGB PNG。程序接受不超过 8 像素的边缘尺寸偏差，必须覆盖完整选区。此入口不会自动上传。
-- **本地文件**　按原图尺寸和相同 ICC 导入补丁可直接复制。需要校色或羽化时，请先关闭直接替换。
+1. **Codex 生成本地局部补丁**　通过本机 Codex CLI 生成局部补丁 PNG，保存到 `runtime/unified/<任务>/roundN-codex-patch.png`；原图只读，不会覆盖或使用缩略图做底图。
+2. **本机 Photoshop 自动融合**　`app/core/photoshop.py` 通过独立工作进程和 win32com 调用 Photoshop（ProgID `Photoshop.Application`），把补丁按蒙版融合进基准图并导出 PNG，不依赖用户手动操作 Photoshop，也不会用 Photoshop 覆盖原图。若 Photoshop 调用超时会返回中文可操作错误。
+3. **AI 评审**　按原始修图要求核对目标和保留内容，独立判断接缝。AI 与本地检查同时通过才标记合格。
+4. **复评**　首次未通过时重新生成补丁或调整融合。若仅评审服务出错，复评同一张候选图。最多评审两轮，未获通过的版本标记为待复核。
 
-「预览融合」可比较底图、原始补丁、推荐候选、结构叠加、热图、参考区及保护区。用「左右独立校色与过渡」调整两端的明度、色度和过渡宽度，临时预览不会进入历史。「重新试算」复用本地补丁。单色墙面可选轮廓延展，使用时应检查是否遮住了真实结构。
+前置条件：本机安装 Adobe Photoshop 2023 且 COM 接口 `Photoshop.Application` 已注册，当前 Python 环境已安装 `pywin32`（见 `requirements.txt`）。界面确认页会显示 Photoshop 检测状态。完整判定规则、记录字段与测试说明见[统一补丁替换流程](docs/unified_patch_flow.md)。
 
-「应用候选」才创建版本。需要后续修改时在工程中保留源素材，工程也会包含上下文像素。取消保留后可打开合成结果，无法再次融合该层。
-
-云端路线使用 Adobe 连接器的生成式编辑工具，并不操作 Photoshop 桌面窗口或远程 PSD 图层。该路线依赖 Codex 实验接口，账号权限或工具版本变化时可用文件往返。详见[连接方式、奥体验收及性能记录](docs/fusion_v2.md)。
-
-本机无需 GPU 即可进行局部处理。若需同时关闭胶片引擎及 WebView GPU 加速，请先设置 `$env:LOCALRETOUCH_NO_GPU="1"`，再启动程序。
+本机无需 GPU 即可进行局部处理。若需关闭 WebView GPU 加速，请先设置 `$env:LOCALRETOUCH_NO_GPU="1"`，再启动程序。
 
 ## 纯本地处理
 
-- **局部替换**　选择原图，点「手动选区 · Photoshop / 本地补丁」。描述步骤的框限定最大写入范围。使用多边形逐点描边或导入与原图等大的纯黑白 PNG。授权图白色可写，保护图白色禁止写。画笔与橡皮还可微调。载入补丁后可调整缩放、偏移和柔化。对已对齐、已羽化、同色彩空间的图选「原尺寸同 ICC，直接替换」。无 ICC 补丁须先确认其真实来源色域。关闭直接写入才能使用颜色匹配、羽化或泊松融合。
+- **局部替换**　选择原图，点「手动选区 · 补丁替换」或先用 Codex 定位选区。描述步骤的框限定最大写入范围。使用多边形逐点描边或导入与原图等大的纯黑白 PNG。授权图白色可写，保护图白色禁止写。画笔与橡皮还可微调。点击「开始补丁替换」后统一走 Codex 生成局部补丁、本机 Photoshop 自动融合、Agent 核验与必要时的自动二次处理；旧的补丁来源/路线选择已从界面移除。
 - **独立工程**　成片可保存 .lrproj，再从首页打开。它保存当前基准、图层数据与蒙版，含照片与指令，请按私人资料保管。全图处理产生独立基准，跨步骤返工前请另存前一步工程。PSD 保存 RGB 栅格层、用户蒙版与合并预览。编辑软件重新计算图层混合时可能产生差异，像素验收仍使用 PNG 或 TIFF。
 - **摄影模式**　导入后选纯本地、专业手动或智能分析。单击照片可指定最多 5 个样本中心。白色保护区会排除取样，线上预览会将其遮黑。局部试算选 O 保留原图，A 侧重保真，B 在 A 上增加锐化，C 调整降噪强度，M 使用手动参数。点击切片同步比较，确认后才全图计算。可选保存参数，或对无单图蒙版的照片批量应用，批量结果存入 runtime/exports。可选语义保护需自行提供与 ADE20K 150 类、512 × 512 RGB 输入、NCHW 输出兼容的 models/segformer.onnx。
 - **智能建议**　确认待发材料后，Codex 根据预览和切片提供参数建议。每张照片最多请求三次，含重试。拒绝联网或请求失败时使用本地候选。
-- **胶片模拟**　独立整图步骤。默认 Portra 400 与 Portra Endura，可预览后再应用。按强度在 sRGB 显示空间混合，应用后创建新版本。引擎只在本机运行，Vulkan 或提交内存不满足要求时面板提示原因。
 
 ## 第一次修图
 
 1. 在本机 Codex 桌面版登录 ChatGPT。右上角的「检查登录」只检查登录状态，不上传图片，也不验证模型权限。
 2. 每次分析、分块重绘或智能建议都在 `runtime/photo-data` 下新建本地会话。程序固定使用 gpt-6.2-sol 和 high，重绘由 Codex 调用内置图像生成工具。
 3. 选择原始照片或拖入 JPG、PNG、WebP、TIFF、BMP 文件。可以先框出大致范围，再输入“去掉右下角地砖上的纸屑，保留砖缝和旁边的阴影”，点击「用 Codex 定位选区」。
-4. 放大检查蓝色区域。用画笔补齐纸屑边缘，用橡皮擦掉误选的砖缝。按需修改修复指令、边缘过渡、颜色匹配或泊松融合设置，再点「生成并预览」。
-5. 拖动分隔线对比修复前后，检查砖缝是否连续、边缘是否有色差。需要处理另一处时点「继续修下一处」。未保存的图层和历史在关闭后清空，请先保存工程与成片。
+4. 放大检查蓝色区域。用画笔补齐纸屑边缘，用橡皮擦掉误选的砖缝。按需修改修复指令，再点「开始补丁替换」。程序会依次显示「Codex 生成局部补丁 → 本机 Photoshop 融合 → Agent 核验 → 必要时自动二次处理 → 完成与核验结果」，请保持本机 Photoshop 可正常启动。
+5. 拖动分隔线对比修复前后，检查砖缝是否连续、边缘是否有色差；结果页会显示核验结论与每轮记录。需要处理另一处时点「继续修下一处」。未保存的图层和历史在关闭后清空，请先保存工程与成片。
 6. 点击「导出成片」，用新文件名保存。建议先存 PNG 母版，再按需另存 JPEG 分享副本（质量可选 85、92、95、100）。后端拒绝覆盖原片和已有文件。每次另存生成同名 .audit 目录，内有 report.json 及适用的 mask.png、changed.png 和 preview.png。校验失败的母版不会按目标名发布，精度不受支持的副本另标「未验收」。
 
 ## 画布操作与快捷键
@@ -76,7 +71,7 @@ $py = ".\.venv313\Scripts\python.exe"
 
 ## 修复图层（单独关闭 / 重生成 / 重叠提示 / 只读自检）
 
-每次「开始修复」都会记成一个补丁层（蒙版内的生成像素 + 羽化权重 + 当时的提示词与融合参数），最终成片始终由「原图 + 启用的图层按顺序合成」得到，而不是把上一版成品整图交给 AI 反复重绘（契约见 `docs/edit_layers_spec.md`）。成片面板的「修复图层」列表支持：
+每次「开始补丁替换」都会记成一个补丁层（蒙版内的融合像素 + 羽化权重 + 当时的提示词、Photoshop 融合参数与核验记录），最终成片始终由「原图 + 启用的图层按顺序合成」得到，而不是把上一版成品整图交给 AI 反复重绘（契约见 `docs/edit_layers_spec.md`）。成片面板的「修复图层」列表支持：
 
 - **勾选 / 取消**：关闭某一层后从原图重新合成一个新版本，其余层保留；与它重叠且顺序更后的层标「需复检」。
 - **重生成**：以该层下方各层的合成为上下文，用同一蒙版与提示词重新生成这一层并替换，不动其它层。
@@ -88,9 +83,9 @@ $py = ".\.venv313\Scripts\python.exe"
 
 ## Codex CLI 与本地文件
 
-程序优先使用桌面版自带的 CLI，找不到时在 PATH 中查找 codex.exe。运行时跳过用户配置，不修改全局设置。项目路径和模型位于 app/core/config.py。修改后需重新打包。
+程序优先使用桌面版自带的 CLI，找不到时在 PATH 中查找 codex.exe。运行时跳过用户配置，不修改全局设置。项目路径和模型位于 app/core/config.py。修改后需重新打包。统一补丁替换还会调用本机 Photoshop 自动化，需要已安装并注册 COM 的 Photoshop 2023 与 `pywin32`；调用在独立子进程中进行，默认超时 150 秒，结束时关闭本次启动的 Photoshop 实例和文档，不覆盖原图。
 
-发送给 CLI 的临时文件会在调用结束时清理。Codex 会保留会话和生成的补丁。应用只读取当前会话生成的一张方形 PNG，缺少结果或结果不唯一时停止重绘。
+调用 AI 时会保留保护约束：局部补丁生成使用 `EDIT_PROMPT_CONSTRAINTS_EN`，分析/视觉核验使用 `ANALYZE_PROMPT_CONSTRAINTS_ZH`，全流程遵守 `docs/ai_local_regeneration_protection.md`。发送给 CLI 的临时文件会在调用结束时清理；Codex 会保留会话和生成的补丁，应用只读取当前会话生成的一张方形 PNG，缺少结果或结果不唯一时停止重绘，并把本地补丁 PNG 另存到 `runtime/unified/` 工作目录。
 
 
 可用 LOCALRETOUCH_HOME 指定应用数据目录。
@@ -113,7 +108,7 @@ $py = ".\.venv313\Scripts\python.exe"
 
 ## 局部修图实测案例与功能设计
 
-[modify 目录](modify/) 收录了两份局部修图工作流和三份功能设计。当前应用可以分析照片、编辑蒙版、生成局部补丁、管理修复图层并校验导出结果。下方的灯带案例记录了独立修图流程，另可运行 `scripts/check_effects.py` 验证新版后端和本机 GPU。
+[modify 目录](modify/) 收录了两份局部修图工作流和两份功能设计。当前应用可以分析照片、编辑蒙版、生成局部补丁、管理修复图层并校验导出结果。下方的灯带案例记录了独立修图流程，另可运行 `scripts/check_effects.py` 验证新版后端和本机效果。
 
 ### 杭州奥体中心夜景灯带修复
 
@@ -134,13 +129,13 @@ $py = ".\.venv313\Scripts\python.exe"
 - [局部图片替换与选区外原色保护工作流规范](modify/局部图片替换与选区外原色保护工作流规范.md) 第 5 节提供多边形顶点和 Python 复验脚本。在其他电脑上运行时，将 `folder` 改为本地的 `check_eg` 路径。
 - [AI 局部再生成与选区外零偏差修图工作流](modify/AI局部再生成与选区外零偏差修图工作流.md) 按八个步骤说明如何准备原图、固定选区、裁出参考图、生成候选、对齐补丁、合成、导出和复验。遇到天空变淡、边缘重影或纹理断裂时，可以查阅其中的 33 类问题和 30 项验收清单。
 
-### 摄影降噪、锐化与胶片模拟
+### 摄影降噪与锐化
 
 全图工具均需单独选择，不会随局部修复自动运行。对比方法、范围限制和本机实测见[回归报告](docs/implementation_status.md)。
 
 ## 代码与设计文档
 
-界面设计见 [设计思路](设计思路.md) 和 [界面调研](docs/ui_research.md)，前后端接口见 [搭建契约](docs/build_spec.md)，版本和图层的关系见 [图层设计](docs/edit_layers_spec.md)。合成使用本地 Python 图像处理代码，无需启动 Photoshop。
+界面设计见 [设计思路](设计思路.md) 和 [界面调研](docs/ui_research.md)，前后端接口见 [搭建契约](docs/build_spec.md)，版本和图层的关系见 [图层设计](docs/edit_layers_spec.md)，统一补丁替换判定规则见 [统一补丁替换流程](docs/unified_patch_flow.md)。统一流程调用本机 Photoshop 自动融合；旧的融合候选与本地合成能力保留在后端，用于重新融合与测试。
 
 ```
 run_app.py            启动入口
@@ -155,19 +150,19 @@ tests/                test_core.py、test_gui_smoke.py、shots/ 截图与交互�
 
 ## 测试与打包
 
-在项目根目录运行离线测试。自检使用内置样图和模拟服务，检查导入、分析、生成、PNG 导出和选区外像素差异。
+在项目根目录运行离线测试。自检使用内置样图和模拟服务，检查导入、分析、生成、统一补丁替换（离线模拟 Codex/Photoshop/Agent）、PNG 导出和选区外像素差异。
 
 ```powershell
 $env:PYTHONIOENCODING = 'utf-8'
 $py = ".\.venv313\Scripts\python.exe"
-# 有可用 Vulkan 引擎时开启真机测试
-$env:LOCALRETOUCH_REAL_FILM = '1'
 & $py -m unittest discover -s tests -p 'test_*.py'
 # 将对比页、PNG、工程和验收记录写入独立的 runtime/check-日期-时间 目录
 & $py scripts/check_effects.py
-python run_app.py --selftest "$env:TEMP\LocalRetouch-source.json"
-Get-Content -Raw -Encoding UTF8 "$env:TEMP\LocalRetouch-source.json"
+python run_app.py --selftest "$env:TEMP\lr-unified-selftest.json"
+Get-Content -Raw -Encoding UTF8 "$env:TEMP\lr-unified-selftest.json"
 ```
+
+新增的 `tests/test_unified.py` 使用假 Codex、假 Photoshop 与假审查器覆盖正常通过、首次不顺畅二次处理、补丁重生成、二次仍失败、Photoshop/Codex 异常和核验降级；`tests/test_photoshop_integration.py` 是可选的真实 Photoshop 集成测试，未安装或不可用时自动跳过，本机用本地假补丁和模拟 Codex 验证 Photoshop 自动融合与统一流程端到端，并在结束后关闭本次启动的 Photoshop。
 
 查看报告顶层的 `ok` 和最后一步的 `verification`。选区外变化像素数 `outside_changed_pixels` 和最大通道差值 `outside_max_abs_diff` 都应为 0。若 `passed` 为 `false`，请查看 `reasons`。原图没有 ICC 时，`icc_identical` 可以为空，处理方式见 `notes`。
 
@@ -196,13 +191,13 @@ Get-Content -Raw -Encoding UTF8 .\out.json
 ## 已知限制
 
 - 视觉模型返回矩形框，程序没有用本地分割模型细化轮廓。目标形状不规则时，请在生成前手动修整蒙版。
+- 统一补丁替换需要本机已安装 Photoshop 2023（COM ProgID `Photoshop.Application`）和 `pywin32`；未安装或调用超时会返回中文错误，不会静默改用本地合成。
+- 接缝核验是启发式门槛与视觉模型建议的组合，不能替代人工放大检查；Codex 视觉核验不可用时会明确标记录降级并按本地指标判定，二次处理后仍不通过会标注需要人工检查。
 - 大范围修复最多拆成 2×2 个重叠块，分别重绘后再拼接。单块超过 2048 像素时可能缩放，建议放大检查细节和拼接处。
 - 桌面成片导出提供 PNG、TIFF 和 JPEG，分层文件另有 PSD 入口。后端还可识别 WebP 和 BMP 导出请求。JPEG 即使选质量 100 也可能改变选区外像素。
-- 离线自检无法验证真实账号的模型和图像生成权限。
+- 离线自检无法验证真实账号的模型和图像生成权限；真实 Photoshop 集成测试会在本机存在 Photoshop 时实际启动并自动关闭它。
 
 
 ## 许可与来源
 
 LocalRetouch 按 GPL-3.0-or-later 发布，见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。[应用源码](https://github.com/gaozhejun903/Local-touch-up/tree/dev/main) 与打包脚本一同提供。
-
-胶片模拟引擎来自 SpektraLab（© JamesQiu2005，GPL-3.0-or-later），衍生自 Andrea Volpato 的 spektrafilm。固定版本为 spektralab-windows-v2.5.0-beta.1。[对应引擎源码包](https://github.com/JamesQiu2005/SpektraLab/releases/download/spektralab-windows-v2.5.0-beta.1/SpektraLab-2.5.0-beta.1-windows-x64-source.zip)。配置与放大 LUT 使用 CC BY-SA 4.0，随包保留上游许可、变更及第三方声明。二进制资源由脚本获取，不提交到 Git。
