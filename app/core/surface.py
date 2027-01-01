@@ -129,6 +129,26 @@ def recover(base, filled, m, dist, ref):
     out[m] = np.rint(
         out[m] + (softened[m].astype(np.float32) - out[m]) * edge_mix[:, None]
     ).astype(np.uint8)
+    # Blur may borrow the removed illumination from outside the selection.
+    # Suppress only a residual pointing towards the dominant original cast.
+    # Keep the shading of the contact edge and the colour of compatible trim.
+    band = (dist[m] <= 7) & (fade > 0)
+    old = base[m].astype(np.float32)
+    chroma = old - old.mean(axis=1, keepdims=True)
+    cast = np.median(chroma[dist[m] > 4], axis=0) if interior.any() else np.zeros(3)
+    magnitude = np.linalg.norm(cast)
+    if magnitude > 18 and band.any():
+        axis = cast / magnitude
+        boundary = out[m][band].astype(np.float32)
+        excess = boundary - boundary.mean(axis=1, keepdims=True)
+        similarity = (excess @ axis) / np.maximum(1, np.linalg.norm(excess, axis=1))
+        # Do not neutralize the intended finish if it has the projected hue.
+        target = np.median(rgb[dist[m] > 4], axis=0) * 255
+        expected = max(3, float((target - target.mean()) @ axis))
+        amount = np.clip((similarity - 0.65) / 0.28, 0, 1) * fade[band]
+        excess_cast = np.maximum(0, excess @ axis - expected)
+        boundary -= (amount * excess_cast)[:, None] * axis
+        out[yy[band], xx[band]] = np.rint(boundary.clip(0, 255)).astype(np.uint8)
     out[yy[fade == 0], xx[fade == 0]] = base[yy[fade == 0], xx[fade == 0]]
     evidence = {
         name: {"lab": values[0].tolist(), "outside": values[1], "inside": values[2]}

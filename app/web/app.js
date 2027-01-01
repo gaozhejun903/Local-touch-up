@@ -434,7 +434,8 @@
     if (isResult) {
       const r = S.result;
       el.resultNote.textContent = r.note || '只重画了蒙版区域，其余像素保持原样。';
-      const modes = { local_patch:'本地补丁', film_engine:'胶片模拟', denoise:'降噪与锐化', masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
+      studio?.fusion.automated.result(r.verification);
+      const modes = { codex_photoshop:r.verification?.backend==='cloud'?'Adobe 云端 · 自动核验':'本机 Photoshop · 自动核验', local_patch:'本地补丁', film_engine:'胶片模拟', denoise:'降噪与锐化', masked_edit: '带蒙版编辑', prompt_only_fallback: '纯提示词退化', demo_local: '本地演示修补', recomposite: '图层重合成' };
       el.resultMode.textContent = modes[r.mode_used] || r.mode_used || '';
       el.resultElapsed.textContent = (r.elapsed_ms != null ? r.elapsed_ms + ' ms' : '');
     }
@@ -798,6 +799,9 @@
       desc: el.descInput.value,
       instr: el.instrInput.value,
       route: document.getElementById('route').value,
+      autoCloud: document.getElementById('autoCloud').checked,
+      psWidth: document.getElementById('psWidth').value,
+      psMatch: document.getElementById('psMatch').checked,
     });
     if (opts && opts.state) snap.state = opts.state;
     if (opts && opts.feather != null) snap.maskSpec.feather = opts.feather;
@@ -856,9 +860,12 @@
     setState(s.state);
     if (s.state === 'confirm') {
       el.instrInput.value=s.instr||'';
+      document.getElementById('autoCloud').checked=!!s.autoCloud;
+      document.getElementById('psWidth').value=s.psWidth??'';
+      document.getElementById('psMatch').checked=!!s.psMatch;
       if(s.route && s.route!==document.getElementById('route').value){
         studio.clearPatch();studio.fusion.setRoute(s.route);
-      }
+      } else studio.fusion.sync();
     }
     if (s.state === 'result' && S.result) {
       refreshEdits(S.result.image.id);
@@ -1021,7 +1028,29 @@
         blend.onclick=()=>studio.fusion.reblend(item);
         actions.appendChild(blend);
       }
-      if(item.mode_used!=='local_patch')actions.appendChild(regen);
+      if(item.verification?.rounds?.length){
+        const review=document.createElement('button');
+        review.type='button';review.className='layer-regen';review.textContent='核验记录';
+        review.disabled=locked;
+        review.onclick=()=>{
+          const panel=document.createElement('dialog');
+          panel.className='remote-dialog';
+          const title=document.createElement('h2');
+          title.textContent=item.label+' · 保存时的核验';
+          panel.append(title);
+          for(const r of item.verification.rounds){
+            const p=document.createElement('p');
+            p.textContent='第 '+r.round+' 轮 · '+(r.passed?'通过':(r.failure_reasons||[]).join('，'));
+            panel.append(p);
+          }
+          const close=document.createElement('button');
+          close.className='btn ghost';close.textContent='关闭';
+          close.onclick=()=>panel.close();panel.onclose=()=>panel.remove();
+          panel.append(close);document.body.append(panel);panel.showModal();
+        };
+        actions.appendChild(review);
+      }
+      if(item.mode_used!=='local_patch' && item.transform?.backend!=='cloud')actions.appendChild(regen);
       actions.appendChild(del);
 
       li.appendChild(chk);
@@ -1379,6 +1408,8 @@
     if (!S.baseId) return;
     const route=document.getElementById('route').value;
     const spill=route==='spill';
+    const auto=studio.fusion.automated.selected();
+    if(auto&&S.mock){toast('自动融合需要桌面端连接','warn');return;}
     if(spill && S.mock){toast('反光校正需要桌面端','warn');return;}
     const fromFile=['file','adobe'].includes(route);
     const patch=fromFile?studio.patchOptions():null;
@@ -1398,13 +1429,14 @@
       if (!S.mock) {const confirmed=await S.api.confirm_limit(S.baseId,S.hintBox);if(!confirmed.ok) throw Error(confirmed.error);}
       const spec={...S.maskSpec,patch,limit:S.hintBox,feather:Number(el.featherRange.value)};
       el.loadingText.textContent=spill?'正在分析选区内的反光…':patch?'正在读取补丁…':'正在生成局部补丁…';
-      if(route==='cloud'){
+      if(route==='cloud'&&!auto){
         spec.patch=await studio.fusion.cloud(S.baseId,spec,instruction);
         if(!spec.patch){setState('confirm');el.instrInput.value=instruction;return;}
       }
-      const r=preview ? await studio.fusion.preview(S.baseId,spec,description,instruction)
+      const r=auto ? await studio.fusion.automated.run(S.baseId,spec,description,instruction)
+        : preview ? await studio.fusion.preview(S.baseId,spec,description,instruction)
         : await S.api.generate(S.baseId,description,instruction,spec,S.colorMatch,S.poisson);
-      if(preview&&!r){setState('confirm');el.instrInput.value=instruction;return;}
+      if((auto||preview)&&!r){setState('confirm');el.instrInput.value=instruction;return;}
       if (!r || !r.ok) {
         toast((r && r.error) || '修复失败', 'error');
         setState('confirm');el.instrInput.value=instruction;
@@ -1416,7 +1448,8 @@
       pushUndoSnap(preSnap);
       setState('result');
       await refreshEdits(S.result.image.id);
-      toast('修复完成', 'ok');
+      if(r.result.verification?.needs_manual_review)toast('候选已保存，请人工复核','warn');
+      else toast('修复完成', 'ok');
       const overlaps = Array.isArray(r.result.overlaps) ? r.result.overlaps : [];
       if (overlaps.length) {
         const top = overlaps.reduce((a, b) => ((Number(b.ratio) || 0) > (Number(a.ratio) || 0) ? b : a));

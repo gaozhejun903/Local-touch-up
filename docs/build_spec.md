@@ -147,3 +147,14 @@ D:\HDU\photo_app\
 
 - 前端：用普通浏览器打开 `app/web/index.html`（带 `?demo=1&state=...`）无控制台报错；1440×900 与 1120×720 两档截图布局不溢出、不重叠；所有状态可达。
 - 后端：`python -m unittest tests.test_core -v` 全绿；`python -c "from app.core.bridge import Api; print(Api().bootstrap())"` 正常输出。
+
+## 6. 统一补丁替换接口（新增）
+
+「补丁来源」可选本机 Photoshop 自动融合或 Adobe 云端编辑。云端可单独勾选自动核验。保留 Codex、裁片往返、本地文件与反光校正。完整流程见 [补丁替换与核验](unified_patch_flow.md)。
+
+- `photoshop_status()` -> `{ok, available, detail, prog_id, photoshop_path, pywin32}`：只读检测本机 Photoshop COM 与 pywin32，不启动 Photoshop。
+- `unified_start(image_id, spec, description, instruction, options=None)` -> `{ok, job_id, image_id}`：冻结蒙版、版本修订号与任务参数。
+- `unified_status(job_id)` -> `{ok, stage, message, round}`：stage 为 `queued/codex_patch/adobe_patch/photoshop_fuse/agent_review/second_pass/saving/done/failed`。
+- `unified_run(job_id)` -> 与 `generate` 相同的 `{ok, result}`；`result.mode_used="codex_photoshop"`，并附 `result.verification`（`passed`、`needs_manual_review`、`degraded`、`method`、`final_round`、`reasons`、`rounds[]`、`work_dir`、`elapsed_ms`）。
+- `unified_cancel(job_id)` / `unified_replace(image_id, spec, description, instruction, options=None)`：取消或一次完成启动与执行（测试与离线自检用）。
+- 约束不变：Codex 补丁与视觉核验都必须注入 `app/core/policy.py` 约束；Photoshop 结果只写入蒙版内像素，蒙版外零差异，最终保存仍经 `bridge._generate` 与导出逐像素/ICC 复验。

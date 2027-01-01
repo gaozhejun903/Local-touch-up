@@ -189,7 +189,8 @@
         <label class="field-label" for="route">补丁来源</label>
         <select class="field" id="route">
           <option value="codex">Codex · 生成局部补丁</option>
-          <option value="cloud">Adobe · 云端生成式编辑</option>
+          <option value="cloud">Photoshop · Adobe 云端</option>
+          <option value="localPS">Photoshop · 本机自动融合</option>
           <option value="adobe">Adobe Photoshop · 裁片往返</option>
           <option value="spill">反光与溢色 · 本地校正</option>
           <option value="file">本地文件 · 导入补丁</option>
@@ -198,6 +199,15 @@
           <p class="hint">通过 Codex 连接 Adobe 云端工具。发送参考裁片与指令，按本地蒙版合成。可能消耗生成额度。</p>
           <button id="cloudTest" type="button" class="btn ghost small">检测连接</button>
           <p id="cloudInfo" role="status" class="hint"></p>
+          <label class="ps-choice"><input type="checkbox" id="autoCloud"> 自动融合与 AI 核验</label>
+        </div>
+        <div id="psAutomatic" hidden>
+          <p id="psEnvInfo" role="status" class="hint"></p>
+          <details><summary>自动融合参数</summary>
+            <label class="field-label" for="psWidth">向内羽化宽度（像素）</label>
+            <input class="field" id="psWidth" type="number" min="0" max="128" placeholder="自动">
+            <label class="ps-choice" id="psMatchLabel"><input type="checkbox" id="psMatch"> 本机融合时匹配颜色</label>
+          </details>
         </div>
         <div id="psPanel" hidden>
           <p class="hint">先导出参考裁片和蒙版，在 Adobe 中处理后导回原尺寸 PNG。允许最多 8 px 的边缘偏差，必须覆盖选区。应用不会自动上传。</p>
@@ -261,6 +271,10 @@
           <p class="muted">只重生成蒙版内的区域，并与周围衔接。</p>
         </header>
         <div class="progress" aria-hidden="true"><span></span></div>
+        <div id="psProgress" hidden>
+          <p id="psStage" role="status" class="hint"></p>
+          <button class="btn ghost full" id="psCancel">取消任务</button>
+        </div>
       </div>
 
       <div class="insp-section" data-for="result">
@@ -271,6 +285,7 @@
         </header>
         <div class="ai-card">
           <p class="note" id="resultNote"></p>
+          <details id="psReview" hidden><summary></summary><div id="psRounds"></div></details>
           <p class="hint" id="spillHint" hidden><span id="spillSwatch"></span> 选区外仍有相近颜色，可能是反光、残留色边或物体原色，未改动。需要校正时请另画选区。</p>
           <div class="result-meta mono"><span id="resultMode"></span><span id="resultElapsed"></span></div>
         </div>
@@ -323,6 +338,7 @@
   </div>
 
   <div class="toast-wrap" id="toasts" aria-live="polite"></div>
+  <script src="automation.js"></script>
   <script src="fusion.js"></script>
   <script src="studio.js"></script>
   <script src="app.js"></script>

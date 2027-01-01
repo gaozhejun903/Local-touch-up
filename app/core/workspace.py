@@ -313,6 +313,8 @@ class Workspace:
                             "tiles",
                             "crop_side",
                             "transform",
+                            "needs_review",
+                            "verification",
                         )
                         if k in layer
                     }
@@ -377,6 +379,7 @@ class Workspace:
                         "tiles",
                         "crop_side",
                         "transform",
+                        "verification",
                         "enabled",
                     )
                     if k in row
@@ -424,7 +427,7 @@ class Workspace:
                     mask_spec=spec,
                     root_id=root,
                     order=i + 1,
-                    needs_review=False,
+                    needs_review=bool(row.get("needs_review", False)),
                     overlaps=[],
                     elapsed_ms=0,
                 )

@@ -6,9 +6,13 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
   const dialog=document.createElement('dialog');
   dialog.className='fusion';
   document.body.append(dialog);
+  const automated=window.setupAutomation({S,call});
+  $('autoCloud').onchange=sync;
   function sync() {
     const ps=route.value==='adobe', cloud=route.value==='cloud', file=route.value==='file', copy=file&&direct.checked;
     const spill=route.value==='spill';
+    const auto=automated.selected();
+    automated.sync();
     $('cloudPanel').hidden=!cloud;
     $('localPatch').hidden=!(file||ps);
     $('psPanel').hidden=!ps;
@@ -20,13 +24,18 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
     }
     $('instrInput').hidden=file||spill;
     document.querySelector('[for=instrInput]').hidden=file||spill;
-    mode.hidden=document.querySelector('[for=blendMode]').hidden=copy||spill;
+    mode.hidden=document.querySelector('[for=blendMode]').hidden=auto||copy||spill;
     mode.querySelector('[value=legacy]').disabled=ps||cloud;
     if((ps||cloud) && mode.value==='legacy') mode.value='smart';
-    $('legacyControls').hidden=copy||spill||mode.value!=='legacy';
-    $('tune').hidden=copy||spill||mode.value==='legacy';
+    $('legacyControls').hidden=auto||copy||spill||mode.value!=='legacy';
+    $('tune').hidden=auto||copy||spill||mode.value==='legacy';
     for(const k of ['partition','tint','light']) $(k).disabled=!['smart','multi'].includes(mode.value);
     $('edgePx').disabled=mode.value==='poisson';
+    if(auto){
+      $('btnGenerate').textContent=cloud?'云端生成并核验':'本机融合并核验';
+      $('routeInfo').textContent='结合接缝检测与 AI 评审，最多两轮。未通过时保留候选并标记待复核。';
+      return;
+    }
     if(spill){
       $('routeInfo').textContent='圈选反光表面，或沿色边画一条窄选区，在预览切换「细边去色」。请用保护区排除同色物体。全程离线。';
       $('btnGenerate').textContent='预览反光校正';
@@ -39,6 +48,7 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
   mode.onchange=direct.onchange=sync;
   function setRoute(value) {
     route.value=value;
+    if(value==='codex') $('autoCloud').checked=false;
     direct.checked=false;
     $('psPath').textContent='';
     $('revealPS').hidden=true;
@@ -468,5 +478,5 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
     }catch(e){toast(e.message,'error');}
   }
   sync();
-  return {sync,setRoute,preview,reblend,cloud};
+  return {sync,setRoute,preview,reblend,cloud,automated};
 };

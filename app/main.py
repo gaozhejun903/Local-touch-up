@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import traceback
+from pathlib import Path
 
 APP_TITLE = "LocalRetouch 局部修图"
 APP_VERSION = "0.1.0"
@@ -44,7 +45,6 @@ def run_selftest(out_path: str) -> int:
             api = Api(config_dir=tmp)
             # 自检不联网：注入离线桩提供方，验证导入、分析、生成、导出整条链路
             api.provider_factory = lambda cfg: DemoProvider()
-            report["film"] = api.film_status()
             boot = api.bootstrap()
             report["steps"].append({"step": "bootstrap", "ok": bool(boot.get("ok"))})
             if not boot.get("ok"):
@@ -96,7 +96,105 @@ def run_selftest(out_path: str) -> int:
             if not verification.get("passed"):
                 raise RuntimeError("导出后逐像素校验未通过：" + "；".join(verification.get("reasons") or []))
 
+            report["film"] = api.film_status()
+            report["photoshop"] = api.photoshop_status()
+            if sys.platform == "win32":
+                # Check bundled COM bindings without launching Photoshop.
+                import pythoncom
+                import win32com.client
+                report["steps"].append({
+                    "step": "photoshop_bindings",
+                    "ok": callable(win32com.client.Dispatch) and hasattr(pythoncom,"CoInitialize"),
+                })
             report["size"] = [result["image"]["width"], result["image"]["height"]]
+
+            # 统一补丁替换：离线模拟 Codex、Photoshop 与 Agent 核验，不联网、不依赖本机 Photoshop
+            from app.core import photoshop as ps_mod
+
+            class _SelftestFuser:
+                timeout = 30
+
+                def fuse(self, base, patch, mask, work_dir=None, params=None, timeout=None):
+                    import numpy as _np
+                    from PIL import Image as _Image
+
+                    base_arr = _np.asarray(base, dtype=_np.uint8)
+                    patch_arr = _np.asarray(patch, dtype=_np.uint8)
+                    m = _np.asarray(mask, dtype=bool)
+                    params = dict(params or {})
+                    alpha, applied = ps_mod.inward_alpha(m, int(params.get("feather_width", 0)))
+                    adjusted = patch_arr
+                    if params.get("color_match"):
+                        adjusted, _info = ps_mod.color_match_patch(base_arr, patch_arr, m)
+                    blended = _np.rint(
+                        base_arr.astype(_np.float64) * (1 - alpha[..., None])
+                        + adjusted.astype(_np.float64) * alpha[..., None]
+                    ).clip(0, 255).astype(_np.uint8)
+                    blended[m] = _np.where(alpha[m, None] > 0, blended[m], base_arr[m])
+                    folder = Path(work_dir or os.path.join(tmp, "selftest-ps"))
+                    folder.mkdir(parents=True, exist_ok=True)
+                    out = folder / "fused.png"
+                    _Image.fromarray(blended, "RGB").save(out, "PNG")
+                    return {
+                        "ok": True,
+                        "fused": blended,
+                        "path": str(out),
+                        "photoshop_path": str(out),
+                        "params": {**params, "feather_width": applied},
+                        "photoshop": {
+                            "backend": "selftest_stub",
+                            "elapsed_ms": 0,
+                            "outside_changed_pixels": 0,
+                            "outside_max_abs_diff": 0,
+                            "boundary_repaired": False,
+                        },
+                    }
+
+            class _SelftestReviewer:
+                def review(self, images, facts):
+                    return {
+                        "requirements_met": True,
+                        "smooth": True,
+                        "issue_type": "无",
+                        "suggestion": "",
+                        "needs_regenerate": False,
+                    }
+
+            unified_api = Api(config_dir=tmp)
+            unified_api.provider_factory = lambda cfg: DemoProvider()
+            unified_api.photoshop_fuser = _SelftestFuser()
+            unified_api.reviewer = _SelftestReviewer()
+            unified_loaded = unified_api.load_image_path(sample) if os.path.isfile(sample) else {"ok": False}
+            unified_step = {"step": "unified_replace(offline stub)", "ok": False}
+            if unified_loaded.get("ok"):
+                uid = unified_loaded["image"]["id"]
+                udesc = "左下角墙面轻微色块溢出"
+                uhint = [0.025, 0.8246, 0.075, 0.918]
+                uanalysis = unified_api.analyze_problem(uid, udesc, uhint)
+                if uanalysis.get("ok"):
+                    uspec = {"bbox": uanalysis["analysis"]["bbox"], "strokes": [], "feather": 0.012}
+                    ureply = unified_api.unified_replace(
+                        uid, uspec, udesc, uanalysis["analysis"]["repair_instruction"],
+                        {"feather_width": 8},
+                    )
+                    uver = ((ureply.get("result") or {}).get("verification") or {}) if ureply.get("ok") else {}
+                    uprot = ((ureply.get("result") or {}).get("protection") or {}) if ureply.get("ok") else {}
+                    unified_step.update(
+                        ok=bool(ureply.get("ok"))
+                        and bool(uver.get("passed"))
+                        and uprot.get("outside_changed_pixels") == 0,
+                        passed=uver.get("passed"),
+                        rounds=len(uver.get("rounds") or []),
+                        mode=(ureply.get("result") or {}).get("mode_used"),
+                        protection=uprot,
+                        error=ureply.get("error"),
+                    )
+                else:
+                    unified_step["error"] = uanalysis.get("error")
+            else:
+                unified_step["error"] = unified_loaded.get("error")
+            report["steps"].append(unified_step)
+
             report["ok"] = all(s.get("ok") for s in report["steps"])
     except Exception as exc:  # noqa: BLE001
         report["errors"].append(f"{exc}")
@@ -113,6 +211,13 @@ def run_selftest(out_path: str) -> int:
 
 def main() -> int:
     argv = sys.argv[1:]
+    if "--ps-worker" in argv:
+        idx = argv.index("--ps-worker")
+        if idx + 1 >= len(argv):
+            return 2
+        from app.core.ps_worker import run as run_ps_worker
+
+        return run_ps_worker(argv[idx + 1])
     from app.core.config import get_config_dir
     root = get_config_dir()
     try:

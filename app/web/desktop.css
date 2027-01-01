@@ -227,3 +227,13 @@ dialog.fusion[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:
 #variants .btn {white-space:normal;height:auto;min-height:32px;text-align:left}
 #spillHint{margin:8px 0;color:var(--secondary);line-height:1.55}
 #spillSwatch{display:inline-block;width:12px;height:12px;vertical-align:-1px;border:1px solid #0002;border-radius:3px}
+.ps-choice{display:flex;align-items:center;gap:8px;color:var(--text);font-size:13px;margin:10px 0}
+.ps-choice input{accent-color:var(--accent);width:15px;height:15px;margin:0}
+#psAutomatic,#psReview,#psProgress{font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+#psAutomatic details,#psReview{margin-top:8px}
+#psAutomatic summary,#psReview summary{color:var(--accent);cursor:pointer}
+#psRounds p{padding:7px 0;border-top:1px solid var(--hairline)}
+#psRounds{max-height:31vh;overflow:auto}
+.remote-dialog{max-height:85vh;overflow:auto;overflow-wrap:anywhere}
+#psAutomatic .field-label{margin:10px 0 5px;display:block}
+#psStage{margin:10px 0}

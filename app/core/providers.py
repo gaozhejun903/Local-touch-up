@@ -213,7 +213,7 @@ class CodexProvider:
         ok = proc.returncode == 0 and b"ChatGPT" in proc.stdout + proc.stderr
         return dict(ok=ok, detail="已登录 ChatGPT，未发送图片" if ok else "请先运行 codex login 登录 ChatGPT")
 
-    def request(self, prompt, images, edit=False):
+    def request(self, prompt, images, edit=False, timeout=1800):
         args = ["exec", "--ignore-user-config", "--skip-git-repo-check", "--json",
                 "-C", str(config.PROJECT), "-s", "read-only", "-c", 'approval_policy="never"',
                 "--disable", "shell_tool", "-m", config.MODEL, "--effort", config.EFFORT]
@@ -222,7 +222,11 @@ class CodexProvider:
                 path = Path(temp) / f"input{n}.png"
                 img.save(path, "PNG")
                 args.extend(["-i", str(path)])
-            proc = execute([*args, "-"], "局部修图 · " + ("生成补丁" if edit else "分析照片") + "\n" + prompt)
+            payload = "局部修图 · " + ("生成补丁" if edit else "分析照片") + "\n" + prompt
+            if timeout == 1800:
+                proc = execute([*args, "-"], payload)
+            else:
+                proc = execute([*args, "-"], payload, timeout=timeout)
         thread = answer = error = ""
         completed = False
         for line in proc.stdout.splitlines():
@@ -327,6 +331,14 @@ class CodexProvider:
         if result.width != result.height:
             raise ProviderError("生成补丁比例与方形参考图不符，已停止合成")
         return result, "masked_edit"
+
+    def review_seam(self, images, facts, timeout=120):
+        """融合后接缝视觉核验：发送融合后/融合前局部裁片，要求严格返回 JSON。"""
+        from . import unified
+
+        prompt = unified.build_review_prompt(facts)
+        data = self.request(prompt, list(images), timeout=timeout)
+        return unified.normalize_review(data)
 
 
 def get_provider(cfg):

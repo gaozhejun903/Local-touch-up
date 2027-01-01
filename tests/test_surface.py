@@ -51,6 +51,14 @@ class SurfaceTests(unittest.TestCase):
         self.assertLess(out[90, 80:300, 1].std(), 6)
         np.testing.assert_array_equal(out[90, 40:55], self.base[90, 40:55])
 
+    def test_clipping_edge_does_not_borrow_colored_reflection(self):
+        self.base[40:45, 85:300] = [10, 122, 215]
+        variants, _, _ = fusion.compare(self.base, self.source, self.mask, self.opts)
+        output = variants["N"]["output"]
+        rim = output[45:48, 100:270].astype(float)
+        self.assertLess((rim[..., 2] - rim[..., 0]).max(), 15)
+        np.testing.assert_array_equal(output[~self.mask], self.base[~self.mask])
+
     def test_grain_cannot_restore_blue_at_the_rim(self):
         # Reproduce a texture pass that restores original data wherever its
         # own weight is zero. The completed material still owns the inner rim.
