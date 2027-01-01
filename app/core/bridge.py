@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import io
 import base64
-from . import guard, film
+from . import guard, film, spill
 from .optimizer import Photo
 from .workspace import Workspace
 from .retouch import Retouch, source_record
@@ -631,7 +631,12 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                     new_raw[y:b, x:r][cut] = e["native"][cut]
                 if covered is None:
                     covered = np.zeros_like(combined_mask)
-                covered |= self._layer_mask(e, result_img.size)
+                if e.get("transform", {}).get("spill"):
+                    # Transparent, non-target pixels still belong to the lower native layer.
+                    x, y, r, b = e["bbox"]
+                    covered[y:b, x:r] |= e["alpha"] > 0
+                else:
+                    covered |= self._layer_mask(e, result_img.size)
             if not np.array_equal(new_raw[~combined_mask], root_raw[~combined_mask]):
                 raise ValueError("原生像素合成越界，已阻止保存")
         return new_raw, raw_preserved, raw_note
@@ -840,6 +845,9 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
             if layer["transform"].get("fusion"):
                 report=layer["transform"]["fusion"]
                 note = f"融合 {report['candidate']} · 选区外差异为 0，请放大复核边缘"
+                if layer["transform"].get("spill"):
+                    correction = "细边去色" if report["options"].get("fringe") else "反光校正"
+                    note = f"已完成{correction}，选区外差异为 0。请放大复核亮斑和同色物体。"
                 elapsed_ms += report["elapsed_ms"]
             if mode_used != "demo_local" and tiles_used > 1:
                 note = f"{note}（原分辨率分 {tiles_used} 块重绘）"
@@ -1257,6 +1265,10 @@ class Api(Retouch, Workspace, Photo, film.FilmAPI):
                 base_arr = np.asarray(
                     imaging.composite_edits(root_img, below), dtype=np.float64
                 )
+                if e is enabled_layers[-1] and not e.get("transform", {}).get("spill"):
+                    hint = spill.nearby(base_arr, final_arr, mask)
+                    if hint:
+                        row["nearby_color"] = hint
                 seam_raw = None
                 if inner.any() and outer.any():
                     seam_raw = float(

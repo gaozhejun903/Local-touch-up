@@ -107,7 +107,7 @@ window.setupStudio = function (tools) {
   bind('manualMask',async()=>{
     if (!S.mock) await call('confirm_limit',S.baseId,S.hintBox);
     commitUndo();
-    S.analysis = {issue_type:'手动选区',interpretation:'可直接导入已对齐的补丁，或填写指令调用图像服务。',repair_instruction:''};
+    S.analysis = {issue_type:'手动选区',interpretation:'可在下方选择反光校正、导入补丁或调用图像服务。',repair_instruction:''};
     S.maskSpec = {bbox:S.hintBox,strokes:[],feather:.012};
     S.tool='rect';
     setState('confirm');

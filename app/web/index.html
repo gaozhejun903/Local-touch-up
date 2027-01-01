@@ -150,7 +150,7 @@
         <p class="hint">Codex 分析会发送整图预览、描述和框选坐标。手动选区可离线使用。</p>
         <div class="panel-actions">
           <button class="btn primary full" id="btnAnalyze" type="button">用 Codex 定位选区</button>
-          <button class="btn ghost full" id="manualMask">手动选区 · Photoshop / 本地补丁</button>
+          <button class="btn ghost full" id="manualMask">手动选区 · 反光 / Photoshop / 补丁</button>
           <button class="btn quiet full" id="exportCurrent">导出当前版本</button>
         </div>
       </div>
@@ -191,6 +191,7 @@
           <option value="codex">Codex · 生成局部补丁</option>
           <option value="cloud">Adobe · 云端生成式编辑</option>
           <option value="adobe">Adobe Photoshop · 裁片往返</option>
+          <option value="spill">反光与溢色 · 本地校正</option>
           <option value="file">本地文件 · 导入补丁</option>
         </select>
         <div id="cloudPanel" hidden>
@@ -270,6 +271,7 @@
         </header>
         <div class="ai-card">
           <p class="note" id="resultNote"></p>
+          <p class="hint" id="spillHint" hidden><span id="spillSwatch"></span> 选区外仍有相近颜色，可能是反光、残留色边或物体原色，未改动。需要校正时请另画选区。</p>
           <div class="result-meta mono"><span id="resultMode"></span><span id="resultElapsed"></span></div>
         </div>
         <div class="studio-row">

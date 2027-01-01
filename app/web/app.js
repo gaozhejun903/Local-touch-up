@@ -925,6 +925,9 @@
 
   function renderLayers() {
     if (!el.layersBlock || !el.layersList) return;
+    const nearby=S.qa.find(row=>row?.enabled && row.nearby_color);
+    document.getElementById('spillHint').hidden=!nearby;
+    if(nearby)document.getElementById('spillSwatch').style.backgroundColor=nearby.nearby_color;
     el.layersBlock.hidden = !S.edits.length;
     el.layersList.innerHTML = '';
     if (!S.edits.length) return;
@@ -968,12 +971,17 @@
       if(item.transform?.tool?.startsWith('Adobe') && item.enabled && item.id===S.result?.image?.edit_id && S.result.mode_used==='local_patch'){
         el.resultMode.textContent='Adobe 云端补丁';
       }
+      const spill=item.transform?.spill;
+      const correction=fusion?.options?.fringe?'细边去色':'反光校正';
+      if(spill && item.enabled && item.id===S.result?.image?.edit_id) el.resultMode.textContent=correction;
       if (qa) {
         const qnode = document.createElement('span');
         const skip = qa.flag === 'skip';
         qnode.className = 'layer-qa' + (!skip && qa.flag === 'check' ? ' warn' : '');
         if (skip) {
           qnode.textContent = '已关闭';
+        } else if(spill && fusion?.metrics && !item.needs_review) {
+          qnode.textContent=correction+' · '+fusion.metrics.changed.toLocaleString()+' 像素';
         } else if(fusion?.metrics && !item.needs_review) {
           const v=fusion.metrics;
           const coverage=Math.round(v.coverage*100);
@@ -1009,7 +1017,7 @@
       del.addEventListener('click', (ev) => { ev.stopPropagation(); onRemoveEdit(item.id); });
       if(item.can_reblend && item.enabled && !S.mock) {
         const blend=document.createElement('button');
-        blend.className='layer-regen';blend.textContent='重新融合';blend.disabled=locked;
+        blend.className='layer-regen';blend.textContent=spill?(fusion?.options?.fringe?'调整色边':'调整反光'):'重新融合';blend.disabled=locked;
         blend.onclick=()=>studio.fusion.reblend(item);
         actions.appendChild(blend);
       }
@@ -1370,11 +1378,13 @@
     if (S.busy) return;
     if (!S.baseId) return;
     const route=document.getElementById('route').value;
+    const spill=route==='spill';
+    if(spill && S.mock){toast('反光校正需要桌面端','warn');return;}
     const fromFile=['file','adobe'].includes(route);
     const patch=fromFile?studio.patchOptions():null;
     if(fromFile&&!patch){toast('请先导入补丁文件','warn');return;}
     if(route==='cloud' && S.mock){toast('云端生成需要桌面端连接','warn');return;}
-    const preview=!S.mock && !patch?.direct && document.getElementById('blendMode').value!=='legacy';
+    const preview=!S.mock && !patch?.direct && (spill || document.getElementById('blendMode').value!=='legacy');
     if (!S.maskSpec.binary && !S.maskSpec.polygon && !S.maskSpec.bbox && (!S.maskSpec.strokes || !S.maskSpec.strokes.length)) {
       toast('蒙版为空，请先框选或涂抹要修改的区域', 'error');
       return;
@@ -1387,7 +1397,7 @@
     try {
       if (!S.mock) {const confirmed=await S.api.confirm_limit(S.baseId,S.hintBox);if(!confirmed.ok) throw Error(confirmed.error);}
       const spec={...S.maskSpec,patch,limit:S.hintBox,feather:Number(el.featherRange.value)};
-      el.loadingText.textContent=patch?'正在读取补丁…':'正在生成局部补丁…';
+      el.loadingText.textContent=spill?'正在分析选区内的反光…':patch?'正在读取补丁…':'正在生成局部补丁…';
       if(route==='cloud'){
         spec.patch=await studio.fusion.cloud(S.baseId,spec,instruction);
         if(!spec.patch){setState('confirm');el.instrInput.value=instruction;return;}

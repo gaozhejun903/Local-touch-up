@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import config, fusion, guard, imaging, placement, policy, providers
+from . import config, fusion, guard, imaging, placement, policy, providers, spill
 from .workspace import safe
 
 
@@ -275,7 +275,13 @@ class Retouch:
             if spec.get("protect"):
                 excluded = imaging.rasterize_mask(base.size, spec["protect"])
             local = spec.get("patch")
-            if local:
+            if options.get("mode") == "spill":
+                box = fusion.context(mask)
+                source = source_record(base.crop(box), box)
+                mode = "local_patch"
+                transform = {"tool": "反光与溢色", "spill": True}
+                description, instruction = "反光与溢色", ""
+            elif local:
                 owner, img, color, rec = self._patches[local["token"]]
                 if (
                     owner != iid
@@ -341,6 +347,8 @@ class Retouch:
         cut = crop(mask, box)
         if int(mask.sum()) != int(cut.sum()):
             raise ValueError("源补丁未覆盖完整选区")
+        if bool(transform.get("spill")) != (options.get("mode") == "spill"):
+            raise ValueError("图层类型不匹配，请重新打开预览")
         task = {
             "iid": iid,
             "revision": revision,
@@ -398,17 +406,22 @@ class Retouch:
 
         check()
         box = task["source"]["box"]
-        choices, report, ref = fusion.compare(
-            task["base"],
-            task["material"],
-            task["cut"],
-            options,
-            box[:2],
-            task["excluded"],
-            check,
-            cache,
-            progress,
-        )
+        if task["transform"].get("spill"):
+            choices, report, ref = spill.compare(
+                task["base"], task["cut"], options, task["excluded"], check
+            )
+        else:
+            choices, report, ref = fusion.compare(
+                task["base"],
+                task["material"],
+                task["cut"],
+                options,
+                box[:2],
+                task["excluded"],
+                check,
+                cache,
+                progress,
+            )
         check()
         grid = task["transform"].get("placement", {})
         if grid.get("note"):
@@ -509,6 +522,8 @@ class Retouch:
             "rgb": v["output"].astype("float32"),
             "alpha": t["cut"].astype("float32"),
         }
+        if t["transform"].get("spill"):
+            patch["alpha"] = np.any(v["output"] != t["base"], axis=2).astype("float32")
         info = dict(
             **t["report"],
             candidate=key,

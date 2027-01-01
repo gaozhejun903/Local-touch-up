@@ -8,6 +8,7 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
   document.body.append(dialog);
   function sync() {
     const ps=route.value==='adobe', cloud=route.value==='cloud', file=route.value==='file', copy=file&&direct.checked;
+    const spill=route.value==='spill';
     $('cloudPanel').hidden=!cloud;
     $('localPatch').hidden=!(file||ps);
     $('psPanel').hidden=!ps;
@@ -17,15 +18,20 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
       $(k).disabled=copy||ps;
       $(k).parentElement.hidden=ps;
     }
-    $('instrInput').hidden=file;
-    document.querySelector('[for=instrInput]').hidden=file;
-    mode.hidden=document.querySelector('[for=blendMode]').hidden=copy;
+    $('instrInput').hidden=file||spill;
+    document.querySelector('[for=instrInput]').hidden=file||spill;
+    mode.hidden=document.querySelector('[for=blendMode]').hidden=copy||spill;
     mode.querySelector('[value=legacy]').disabled=ps||cloud;
     if((ps||cloud) && mode.value==='legacy') mode.value='smart';
-    $('legacyControls').hidden=copy||mode.value!=='legacy';
-    $('tune').hidden=copy||mode.value==='legacy';
+    $('legacyControls').hidden=copy||spill||mode.value!=='legacy';
+    $('tune').hidden=copy||spill||mode.value==='legacy';
     for(const k of ['partition','tint','light']) $(k).disabled=!['smart','multi'].includes(mode.value);
     $('edgePx').disabled=mode.value==='poisson';
+    if(spill){
+      $('routeInfo').textContent='圈选反光表面，或沿色边画一条窄选区，在预览切换「细边去色」。请用保护区排除同色物体。全程离线。';
+      $('btnGenerate').textContent='预览反光校正';
+      return;
+    }
     $('routeInfo').textContent=cloud?'仅在确认发送后联网，取消不会自动重试。':copy?'直接复制原生像素，不做羽化或调色。':ps||file?'仅使用导入文件，不调用模型。':'将裁片、蒙版与指令发给 Codex。';
     $('btnGenerate').textContent=cloud?'云端生成并预览':copy?'直接替换':mode.value==='legacy'?'开始修复':ps||file?'预览融合':'生成并预览';
   }
@@ -114,10 +120,11 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
   }
   async function preview(iid,spec,description,instruction,edit=null) {
     if(dialog.open) throw Error('已有预览正在处理');
-    let opts=edit?.transform?.fusion?.options||options();
+    let opts=edit?.transform?.fusion?.options||(!edit && route.value==='spill'?{mode:'spill'}:options());
     if(opts.mode==='legacy') opts={...opts,mode:'smart'};
     const start=await call('fusion_start',iid,spec,description,instruction,opts,edit?.id||null);
     const id=start.task_id;
+    if(opts.mode==='spill') return spillPreview(start,opts);
     dialog.innerHTML=`
       <header><h2>局部融合</h2><div class="studio-row">
         <select class="field compact" id="inspectType" aria-label="查看内容"><option value="output">当前融合</option>
@@ -336,6 +343,120 @@ window.setupFusion = function({S,call,bind,toast,acceptResult,getPatch,clearPatc
         catch(e){toast(e.message,'error');finish(null);}
       };
       compare();
+    });
+  }
+  function spillPreview(start, opts) {
+    const id=start.task_id;
+    dialog.innerHTML=`
+      <header><h2>反光与溢色</h2><div class="studio-row">
+        <select class="field compact" id="inspectType" aria-label="查看内容">
+          <option value="output">校正后</option><option value="base">校正前</option>
+          <option value="heat">实际改动 · 橙色</option><option value="ref">选区与参考区</option>
+        </select>
+        <select class="field compact" id="inspectZoom" aria-label="缩放">
+          <option value="0">适应画布</option><option value="1">100%</option><option value="2">200%</option>
+        </select></div></header>
+      <div class="workgrid"><div class="workcanvas"><div id="cropView"><img alt="反光校正预览"></div></div>
+      <aside class="workcontrols">
+        <label class="field-label" for="spillType">处理方式</label>
+        <select id="spillType" class="field"><option value="diffuse">表面反光</option><option value="fringe">细边去色</option></select>
+        <strong>目标颜色</strong>
+        <label><input id="spillAuto" type="checkbox" checked> 自动识别颜色</label>
+        <label class="studio-row"><input id="spillColor" type="color" value="#0088ff"> <span id="spillHue"></span></label>
+        <label>去色偏　<output id="strengthValue"></output>
+          <input type="range" min="0" max="100" id="spillStrength"></label>
+        <label>压低亮斑　<output id="dimValue"></output>
+          <input type="range" min="0" max="100" id="spillDim"></label>
+        <p class="hint" id="spillHelp"></p>
+        <p class="hint">选区与参考区视图中，蓝色为选区，绿色为取样区域，橙色为保护区。</p>
+      </aside></div>
+      <footer><span id="previewStatus" role="status"></span>
+        <button id="abort" class="btn ghost">取消</button>
+        <button id="applySpill" class="btn primary" disabled>应用校正</button></footer>`;
+    const type=$('inspectType'), zoom=$('inspectZoom'), img=$('cropView').firstChild;
+    const auto=$('spillAuto'), color=$('spillColor'), strength=$('spillStrength'), dim=$('spillDim');
+    const status=$('previewStatus'), apply=$('applySpill'), abort=$('abort');
+    const method=$('spillType');
+    method.value=opts.fringe?'fringe':'diffuse';
+    auto.checked=!opts.target||opts.target==='auto';
+    if(!auto.checked) color.value=opts.target;
+    strength.value=opts.strength??94;
+    dim.value=opts.dim??75;
+    const scale=()=>{
+      img.style.width=+zoom.value?(start.box[2]-start.box[0])*Number(zoom.value)+'px':'100%';
+      img.style.height=+zoom.value?'auto':'100%';
+    };
+    zoom.onchange=scale;
+    scale();
+    dialog.showModal();
+    return new Promise(resolve=>{
+      let closed=false, ticket=0, timer, data;
+      function finish(result) {
+        if(closed)return;
+        closed=true;
+        clearTimeout(timer);
+        if(!result) call('fusion_cancel',id).catch(()=>{});
+        dialog.close();
+        dialog.replaceChildren();
+        resolve(result);
+      }
+      abort.onclick=()=>finish(null);
+      dialog.oncancel=e=>{e.preventDefault();if(!abort.disabled)finish(null);};
+      async function show() {
+        if(!data||closed)return;
+        const n=++ticket;
+        apply.disabled=true;
+        try {
+          const r=await call('fusion_view',id,'S',type.value);
+          if(closed||ticket!==n)return;
+          img.src=r.preview;
+          await img.decode();
+          if(closed||ticket!==n)return;
+          const count=data.choices.S.changed;
+          status.textContent=count?'预计改动 '+count.toLocaleString()+' 像素 · 仅在选区内':'参数未产生改动';
+          apply.disabled=!count||type.value!=='output';
+          if(count&&type.value!=='output') status.textContent+=' · 请切回校正后再应用';
+        } catch(e){if(!closed&&ticket===n)status.textContent=e.message;}
+      }
+      type.onchange=show;
+      function update() {
+        const n=++ticket;
+        clearTimeout(timer);
+        data=null;
+        apply.disabled=true;
+        color.disabled=auto.checked;
+        $('spillHelp').textContent=method.value==='fringe'?'沿残留色边画窄选区。自动识别易受邻近颜色干扰，请核对色块。需要保留的灯线请画入保护区。':'适合路面、墙面等中性表面。若影响同色物体，请取消并补画保护区。多种反光可分次处理。';
+        $('spillHue').textContent=auto.checked?'自动识别中':color.value;
+        $('strengthValue').textContent=strength.value+'%';
+        $('dimValue').textContent=dim.value+'%';
+        status.textContent='正在计算…';
+        timer=setTimeout(async()=>{
+          try {
+            const result=await call('fusion_preview',id,{mode:'spill',target:auto.checked?'auto':color.value,
+              strength:+strength.value,dim:+dim.value,fringe:method.value==='fringe'});
+            if(closed||n!==ticket)return;
+            data=result;
+            if(auto.checked) color.value=result.report.detected;
+            $('spillHue').textContent=color.value;
+            await show();
+          } catch(e){
+            if(closed||n!==ticket)return;
+            status.textContent=e.message;
+            $('spillHue').textContent=auto.checked?'可手动指定颜色':color.value;
+            img.removeAttribute('src');
+          }
+        },160);
+      }
+      dialog.querySelector('.workcontrols').oninput=update;
+      apply.onclick=async()=>{
+        if(closed||apply.disabled||!data)return;
+        apply.disabled=abort.disabled=type.disabled=true;
+        dialog.querySelector('.workgrid').inert=true;
+        status.textContent='正在核验原始像素…';
+        try {finish(await call('fusion_apply',id,'S',data.revision));}
+        catch(e){toast(e.message,'error');finish(null);}
+      };
+      update();
     });
   }
   async function reblend(edit){
